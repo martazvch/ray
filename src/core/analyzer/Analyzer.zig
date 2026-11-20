@@ -40,7 +40,7 @@ const Interner = misc.Interner;
 const InternerIdx = Interner.Index;
 const GenReport = misc.reporter.GenReport;
 const Sb = misc.StringBuilder;
-const Set = misc.Set;
+const Set = misc.AutoSet;
 const oom = misc.oom;
 
 pub const Context = struct {
@@ -852,6 +852,11 @@ fn rayTypeToFfi(self: *const Self, ty: *const Type) ffi.Type {
         .pointer => .pointer,
         .rawptr => .pointer,
         .str => .string,
+        .c_array => |t| b: {
+            const heap_type = self.alloc.create(ffi.Type) catch oom();
+            heap_type.* = self.rayTypeToFfi(t.child);
+            break :b .{ .array = heap_type };
+        },
         .structure => |*s| {
             var fields = ArrayList(ffi.Type).initCapacity(self.alloc, s.fields.count()) catch oom();
             for (s.fields.values()) |f| {
@@ -2406,6 +2411,7 @@ pub fn field(self: *Self, expr: *const Ast.Field, ctx: *Context) Result {
         },
 
         .array => return self.runtimeObjFnAccess(.array, struct_res.instr, expr.field, struct_res.type),
+        .c_array => return self.runtimeObjFnAccess(.c_array, struct_res.instr, expr.field, struct_res.type),
         .slice => return self.runtimeObjFnAccess(.slice, struct_res.instr, expr.field, struct_res.type),
         .str => return self.runtimeObjFnAccess(.string, struct_res.instr, expr.field, struct_res.type),
 
@@ -2518,6 +2524,7 @@ fn runtimeObjFnAccess(self: *Self, kind: Instr.ObjFn.Kind, instr: InstrIndex, fn
     const func_name = self.ast.toSource(fn_tk);
     const map, const generic, const check_attr1 = switch (kind) {
         .array => .{ &self.state.array_fns, ty.array.child, false },
+        .c_array => .{ &self.state.array_fns, ty.c_array.child, false },
         .slice => .{ &self.state.array_fns, ty.slice.child, true },
         .string => .{ &self.state.string_fns, self.ti.getCached(.void), false },
     };
@@ -3240,6 +3247,10 @@ fn indexing(self: *Self, expr: *const Ast.Indexing, ctx: *Context) Result {
             .scalar => t.child,
             .range => expr_res.type,
         },
+        .c_array => |t| switch (index_kind) {
+            .scalar => t.child,
+            .range => expr_res.type,
+        },
         .slice => |t| b: {
             if (ctx.in_assign and t.is_const) return self.err(
                 .{ .assign_to_constant = .{ .name = self.typeName(expr_res.type) } },
@@ -3271,6 +3282,7 @@ fn indexing(self: *Self, expr: *const Ast.Indexing, ctx: *Context) Result {
                 .index_kind = index_kind,
                 .kind = switch (expr_res.type.*) {
                     .array => .array,
+                    .c_array => .c_array,
                     .slice => .slice,
                     .str => .str,
                     else => unreachable,
@@ -4169,8 +4181,7 @@ fn pointer(self: *Self, expr: *Expr, is_const: bool, span: Span, ctx: *Context) 
     return .{
         .type = if (is_slice)
             self.ti.intern(.{ .slice = .{ .child = switch (res.type.*) {
-                .array => |t| t.child,
-                .slice => |t| t.child,
+                inline .array, .slice, .c_array => |t| t.child,
                 else => unreachable,
             }, .is_const = is_const } })
         else
@@ -4288,6 +4299,7 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
 
             return switch (arr_type.kind) {
                 .array => .{ .type = self.ti.intern(.{ .array = .{ .child = child } }) },
+                .c_array => .{ .type = self.ti.intern(.{ .c_array = .{ .child = child } }) },
                 .slice => .{ .type = self.ti.intern(.{ .slice = .{ .child = child, .is_const = false } }) },
                 .const_slice => .{ .type = self.ti.intern(.{ .slice = .{ .child = child, .is_const = true } }) },
             };
@@ -4483,6 +4495,10 @@ fn performTypeCoercion(self: *Self, decl: *const Type, value_info: *InstrInfos, 
             span,
         ),
         error.CantInferArrayType => self.err(.cant_infer_array_type, span),
+        error.NotPackable => self.err(
+            .{ .type_not_packable = .{ .name = self.typeName(value) } },
+            span,
+        ),
     };
 }
 
@@ -4491,6 +4507,7 @@ const CoerceError = error{
     NotInUnion,
     ErrorNotInUnion,
     CantInferArrayType,
+    NotPackable,
 };
 fn checkTypeCoercion(self: *Self, decl: *const Type, value_info: *InstrInfos, decl_explicit_void: bool, span: Span) CoerceError!*const Type {
     const value = value_info.type;
@@ -4557,7 +4574,7 @@ fn checkTypeCoercion(self: *Self, decl: *const Type, value_info: *InstrInfos, de
         }
         // Array
         else if (value.is(.array)) {
-            return self.checkArrayType(decl, value);
+            return self.checkArrayType(decl, value, value_info, span);
         }
         // Function
         else if (value.is(.function)) {
@@ -4690,7 +4707,13 @@ fn checkUnionType(
 
 /// Try to infer array value type from variable's declared type
 /// Assumes `value` is an array
-fn checkArrayType(self: *Self, decl: *const Type, value: *const Type) CoerceError!*const Type {
+fn checkArrayType(
+    self: *Self,
+    decl: *const Type,
+    value: *const Type,
+    value_info: *InstrInfos,
+    span: Span,
+) CoerceError!*const Type {
     const depth_value, const child_value = value.array.depthAndChild();
 
     check: {
@@ -4700,7 +4723,22 @@ fn checkArrayType(self: *Self, decl: *const Type, value: *const Type) CoerceErro
                 // No type declared and empty array like: var a = [], else infer from declaration
                 return error.CantInferArrayType;
             }
-        } else {
+        }
+        // C array
+        else if (decl.as(.c_array)) |t| {
+            // Coerce []T to [c]T if T is packable
+            if (!isPackable(t.child)) {
+                return error.NotPackable;
+            }
+
+            value_info.instr = self.irb.addInstr(
+                .{ .c_array = .{ .value = value_info.instr, .elem_type = self.rayTypeToFfi(t.child) } },
+                span.start,
+            );
+            return decl;
+        }
+        // Other
+        else {
             if (!decl.is(.array)) break :check;
             const depth_decl, const child_decl = decl.array.depthAndChild();
 
@@ -4723,6 +4761,14 @@ fn checkArrayType(self: *Self, decl: *const Type, value: *const Type) CoerceErro
     }
 
     return error.TypeMismatch;
+}
+
+fn isPackable(ty: *const Type) bool {
+    return switch (ty.*) {
+        .int, .float, .bool, .u8, .uint, .rawptr, .c_array, .pointer => true,
+        .structure => |*s| s.lang == .c,
+        else => false,
+    };
 }
 
 fn checkArrayOfUnion(self: *Self, decl: *const Type.InlineUnion, value: *const Type) bool {

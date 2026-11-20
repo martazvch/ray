@@ -2,9 +2,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArrayMap = std.AutoArrayHashMapUnmanaged;
 
-pub fn Set(comptime T: type) type {
+pub fn Auto(T: type) type {
+    return Custom(T, std.array_hash_map.AutoContext(T));
+}
+
+pub fn Custom(T: type, Context: type) type {
     return struct {
-        set: ArrayMap(T, void),
+        set: std.ArrayHashMapUnmanaged(T, void, Context, !std.array_hash_map.autoEqlIsCheap(T)),
 
         const Self = @This();
 
@@ -82,14 +86,18 @@ pub fn Set(comptime T: type) type {
         pub fn getIndex(self: *const Self, key: T) ?usize {
             return self.set.getIndex(key);
         }
+
+        pub fn getAt(self: *Self, index: usize) T {
+            return self.set.keys()[index];
+        }
     };
 }
 
-test Set {
+test Auto {
     const expect = std.testing.expect;
     const allocator = std.testing.allocator;
 
-    var set: Set(i64) = .empty;
+    var set: Auto(i64) = .empty;
     defer set.deinit(allocator);
 
     try set.add(allocator, 4);
@@ -105,7 +113,7 @@ test "from slice" {
     const expect = std.testing.expect;
     const allocator = std.testing.allocator;
 
-    var set: Set(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
+    var set: Auto(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
     defer set.deinit(allocator);
 
     try expect(std.mem.eql(i64, set.keys(), &[_]i64{ 4, 6, 1 }));
@@ -115,7 +123,7 @@ test "add slice" {
     const expect = std.testing.expect;
     const allocator = std.testing.allocator;
 
-    var set: Set(i64) = .empty;
+    var set: Auto(i64) = .empty;
     defer set.deinit(allocator);
 
     try set.addSlice(allocator, &.{ 4, 6, 4, 1, 6 });
@@ -127,7 +135,7 @@ test "sort" {
     const expect = std.testing.expect;
     const allocator = std.testing.allocator;
 
-    var set: Set(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
+    var set: Auto(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
     defer set.deinit(allocator);
 
     const sortFn = struct {
@@ -144,7 +152,7 @@ test "remove" {
     const expect = std.testing.expect;
     const allocator = std.testing.allocator;
 
-    var set: Set(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
+    var set: Auto(i64) = try .fromSlice(allocator, &.{ 4, 6, 4, 1, 6 });
     defer set.deinit(allocator);
 
     try expect(std.mem.eql(i64, set.keys(), &[_]i64{ 4, 6, 1 }));

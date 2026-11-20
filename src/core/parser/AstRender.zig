@@ -314,6 +314,7 @@ fn renderType(self: *Self, typ: ?*Ast.Type) Error![]const u8 {
         .array => |t| {
             switch (t.kind) {
                 .array => try w.writeAll("[]"),
+                .c_array => try w.writeAll("[c]"),
                 .slice => try w.writeAll("[*]"),
                 .const_slice => try w.writeAll("[&]"),
             }

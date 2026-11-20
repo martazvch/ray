@@ -918,7 +918,13 @@ fn parseScalarType(self: *Self) Error!*Ast.Type {
 
         var kind: Ast.Type.ArrayKind = .array;
 
-        if (self.match(.star)) {
+        if (self.match(.identifier)) {
+            if (std.mem.eql(u8, self.toSource(self.token_idx - 1), "c")) {
+                kind = .c_array;
+            } else return self.errAtPrev(
+                .{ .array_type_not_c_ident = .{ .found = self.toSource(self.token_idx - 1) } },
+            );
+        } else if (self.match(.star)) {
             kind = .slice;
         } else if (self.match(.ampersand)) {
             kind = .const_slice;

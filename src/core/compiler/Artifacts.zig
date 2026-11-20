@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayListUnmanaged;
 const oom = @import("misc").oom;
+const Set = @import("misc").Set;
 const Obj = @import("../runtime/Obj.zig");
 const Value = @import("../runtime/values.zig").Value;
 const TypeId = @import("../analyzer/types.zig").TypeId;
@@ -23,6 +24,10 @@ c_structs: ArrayList(CStructure) = .empty,
 enums: ArrayList(Enum) = .empty,
 unions: ArrayList(Union) = .empty,
 vtables: ArrayList(VTable) = .empty,
+
+/// Ffi types used by those how needs to know type informations
+/// like size or alignment (used by CArray)
+types: Set(ffi.Type, ffi.Type.HashContext) = .empty,
 
 linker: Linker = .empty,
 
@@ -116,6 +121,15 @@ pub fn add(self: *Self, alloc: Allocator, comptime tag: Tag, module: ModIndex, s
     );
 
     self.getSymbolList(tag).append(alloc, value) catch oom();
+}
+
+pub fn addType(self: *Self, alloc: Allocator, ty: ffi.Type) usize {
+    const gop = self.types.getOrPut(alloc, ty) catch oom();
+    if (gop.found_existing) {
+        return gop.index;
+    }
+
+    return self.types.count() - 1;
 }
 
 pub fn addPlaceholder(self: *Self, alloc: Allocator, comptime tag: Tag, module: ModIndex, symbol: usize) usize {

@@ -200,6 +200,14 @@ fn execute(self: *Self) !void {
                 const final = try self.normalizeIndex(array.values.len, index);
                 array.values[final] = value;
             },
+            .c_array_set => {
+                const index = self.stack.pop().int;
+                const array = self.stack.pop().obj.as(Obj.CArray);
+                const value = self.stack.pop();
+
+                const final = try self.normalizeIndex(array.count, index);
+                array.setAt(final, value);
+            },
             .arr_to_slice => {
                 const array = self.stack.peek(0).obj.as(Obj.Array);
                 self.stack.peekRef(0).* = .makeObj(array.slice(self, 0, array.values.len).asObj());
@@ -241,6 +249,15 @@ fn execute(self: *Self) !void {
                 const to_box = self.stack.pop();
                 const boxed = Value.makeObj(Obj.Box.create(self, to_box).asObj());
                 self.stack.push(boxed);
+            },
+
+            .c_array => {
+                const index = self.frame.readByte();
+                const elem_type = self.state.artifacts.types.getAt(index);
+                const carray = Value.makeObj(
+                    Obj.CArray.create(self, self.stack.peekRef(0).obj.as(Obj.Array), elem_type).asObj(),
+                );
+                self.stack.peekRef(0).* = carray;
             },
 
             .call => {
@@ -327,6 +344,15 @@ fn execute(self: *Self) !void {
                 const index = self.frame.readByte();
                 const arity = self.frame.readByte();
                 const array = self.stack.peekRef(arity).obj.as(Obj.Array);
+                const result = array.call(self, (self.stack.top - arity)[0..arity], index);
+
+                self.stack.top -= arity + 1;
+                if (result) |res| self.stack.push(res);
+            },
+            .call_c_array => {
+                const index = self.frame.readByte();
+                const arity = self.frame.readByte();
+                const array = self.stack.peekRef(arity).obj.as(Obj.CArray);
                 const result = array.call(self, (self.stack.top - arity)[0..arity], index);
 
                 self.stack.top -= arity + 1;
@@ -451,6 +477,12 @@ fn execute(self: *Self) !void {
                 const final = try self.normalizeIndex(array.values.len, index);
                 self.stack.push(array.values[final]);
             },
+            .index_c_arr => {
+                const index = self.stack.pop().int;
+                const array = self.stack.pop().obj.as(Obj.CArray);
+                const final = try self.normalizeIndex(array.count, index);
+                self.stack.push(array.getAt(self, final));
+            },
             .index_arr_dup => {
                 const index = self.stack.pop().int;
                 const array = self.stack.pop().obj.as(Obj.Array);
@@ -462,6 +494,12 @@ fn execute(self: *Self) !void {
                 const array = self.stack.pop().obj.as(Obj.Array);
                 const start, const end = try self.checkRangeIndex(array.values.len, range);
                 self.stack.push(Value.makeObj(Obj.Array.create(self, array.obj.type_id, array.values[start..end]).asObj()));
+            },
+            .index_range_c_arr => {
+                const range = self.stack.pop().range;
+                const array = self.stack.pop().obj.as(Obj.CArray);
+                const start, const end = try self.checkRangeIndex(array.count, range);
+                self.stack.push(Value.makeObj(Obj.CArray.createFromArray(self, array, start, end).asObj()));
             },
             .index_str => {
                 const index = self.stack.pop().int;
@@ -657,7 +695,12 @@ fn execute(self: *Self) !void {
             .range_new => self.stack.push(.makeRange(self.stack.pop().int, self.stack.pop().int)),
             .range_new_no_start => self.stack.push(.makeRange(0, self.stack.pop().int)),
             .range_new_no_end => {
-                const end = self.stack.peek(1).obj.as(Obj.Array).values.len;
+                const obj = self.stack.peek(1).obj;
+                const end = switch (obj.kind) {
+                    .array => obj.as(Obj.Array).values.len,
+                    .c_array => obj.as(Obj.CArray).count,
+                    else => unreachable,
+                };
                 self.stack.push(.makeRange(self.stack.pop().int, @intCast(end)));
             },
             .raw_ptr => {
@@ -724,6 +767,16 @@ fn execute(self: *Self) !void {
                 self.gc.pushTmpRoot(obj);
                 defer self.gc.popTmpRoot();
                 const start, const end = try self.checkRangeIndex(array.values.len, range);
+                self.stack.push(.makeObj(array.slice(self, start, end).asObj()));
+            },
+
+            .slice_c_arr => {
+                const range = self.stack.pop().range;
+                const obj = self.stack.pop().obj;
+                const array = obj.as(Obj.CArray);
+                self.gc.pushTmpRoot(obj);
+                defer self.gc.popTmpRoot();
+                const start, const end = try self.checkRangeIndex(array.count, range);
                 self.stack.push(.makeObj(array.slice(self, start, end).asObj()));
             },
 

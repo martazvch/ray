@@ -30,6 +30,7 @@ const Obj = @This();
 
 const Kind = enum {
     array,
+    c_array,
     box,
     closure,
     @"enum",
@@ -51,6 +52,7 @@ const Kind = enum {
     pub fn fromType(T: type) Kind {
         return switch (T) {
             Array => .array,
+            CArray => .c_array,
             Box => .box,
             Closure => .closure,
             Enum => .@"enum",
@@ -234,6 +236,187 @@ pub const Array = struct {
     pub const _defapi_len: ObjFnTypeInfo = .{ .params = &.{}, .return_type = .int, .attr1 = true };
     pub fn _api_len(self: *Self, _: *Vm, _: []Value) ?Value {
         return .makeInt(@intCast(self.values.len));
+    }
+};
+
+pub const CArray = struct {
+    obj: Obj,
+    data: []u8,
+    count: usize,
+    elem_type: ffi.Type,
+    elem_size: usize,
+    storage: Storage,
+
+    const Self = @This();
+    pub const Storage = union(enum) {
+        owned: std.ArrayList(u8),
+        borrowed: *Self,
+    };
+    const funcs = getApiFns(Self);
+
+    pub fn create(vm: *Vm, parent: *const Array, elem_type: ffi.Type) *Self {
+        const elem_ffi = elem_type.ffi(vm.allocator);
+        defer vm.allocator.destroy(@as(*ffi.RawFfiType, @ptrCast(elem_ffi)));
+
+        // Allocate before to not trigger GC
+        const storage: Storage = .{ .owned = ArrayList(u8).initCapacity(
+            vm.gc_alloc,
+            elem_ffi.*.size * parent.values.len,
+        ) catch oom() };
+
+        const obj = Obj.allocate(vm, Self, parent.obj.type_id);
+        obj.count = parent.values.len;
+        obj.elem_type = elem_type;
+        obj.elem_size = elem_ffi.*.size;
+        obj.storage = storage;
+
+        for (parent.values) |val| {
+            obj.pushValueAssumeCapacity(val);
+        }
+        obj.sync();
+
+        if (options.log_gc) std.debug.print("<c array>\n", .{});
+
+        return obj;
+    }
+
+    pub fn createFromArray(vm: *Vm, parent: *const CArray, start: usize, end: usize) *Self {
+        const count = end - start;
+        const storage: Storage = .{ .owned = ArrayList(u8).initCapacity(
+            vm.gc_alloc,
+            parent.elem_size * count,
+        ) catch oom() };
+
+        const obj = Obj.allocate(vm, Self, parent.obj.type_id);
+        obj.count = count;
+        obj.elem_type = parent.elem_type;
+        obj.elem_size = parent.elem_size;
+
+        obj.storage = storage;
+        obj.storage.owned.appendSliceAssumeCapacity(parent.data[start * obj.elem_size .. end * obj.elem_size]);
+        obj.sync();
+
+        if (options.log_gc) std.debug.print("<c array>\n", .{});
+
+        return obj;
+    }
+
+    fn pushValueAssumeCapacity(self: *Self, value: Value) void {
+        const asBytes = std.mem.asBytes;
+
+        switch (self.elem_type) {
+            .bool => self.storage.owned.appendSliceAssumeCapacity(asBytes(&@intFromBool(value.bool))),
+            .int => self.storage.owned.appendSliceAssumeCapacity(asBytes(&@as(c_int, @intCast(value.int)))),
+            .u8 => self.storage.owned.appendSliceAssumeCapacity(asBytes(&@as(u8, @intCast(value.int)))),
+            .uint => self.storage.owned.appendSliceAssumeCapacity(asBytes(&@as(c_uint, @intCast(value.int)))),
+            .f32 => self.storage.owned.appendSliceAssumeCapacity(asBytes(&@as(f32, @floatCast(value.float)))),
+            .f64 => self.storage.owned.appendSliceAssumeCapacity(asBytes(&value.float)),
+            .structure => self.storage.owned.appendSliceAssumeCapacity(value.obj.as(CStructure).bytes),
+            else => unreachable,
+        }
+    }
+
+    pub fn getAt(self: *const Self, vm: *Vm, index: usize) Value {
+        const ptr = self.getPtr(index);
+        return readFfiValue(vm, ptr, self.elem_type, true, null);
+    }
+
+    pub fn setAt(self: *const Self, index: usize, value: Value) void {
+        const ptr = self.getPtr(index);
+        setFfiValue(ptr, self.elem_type, value);
+    }
+
+    pub fn logValue(self: *const Self, index: usize, artifacts: *const Artifacts, writer: *Writer) void {
+        const ptr = self.getPtr(index);
+        printFfiValue(ptr, self.elem_type, index, artifacts, writer, null);
+    }
+
+    fn getPtr(self: *const Self, index: usize) [*]u8 {
+        return self.data.ptr + self.elem_size * index;
+    }
+
+    pub fn slice(self: *Self, vm: *Vm, start: usize, end: usize) *Self {
+        const root = switch (self.storage) {
+            .owned => self,
+            .borrowed => |r| r,
+        };
+
+        const obj = Obj.allocate(vm, Self, self.obj.type_id);
+        obj.count = end - start;
+        obj.elem_size = self.elem_size;
+        obj.elem_type = self.elem_type;
+        obj.storage = .{ .borrowed = root };
+        obj.data = self.data[start * self.elem_size .. end * self.elem_size];
+
+        return obj;
+    }
+
+    fn sync(self: *Self) void {
+        self.data = self.storage.owned.items;
+    }
+
+    pub fn asObj(self: *Self) *Obj {
+        return &self.obj;
+    }
+
+    pub fn deepCopy(self: *const Self, vm: *Vm) *Self {
+        // Avoids GC trigger doing it first
+        var list = ArrayList(u8).initCapacity(vm.gc_alloc, self.data.len) catch oom();
+        list.appendSliceAssumeCapacity(self.data);
+
+        const obj = Obj.allocate(vm, Self, self.obj.type_id);
+        obj.storage = .{ .owned = list };
+        obj.count = self.count;
+        obj.elem_type = self.elem_type;
+        obj.elem_size = self.elem_size;
+        obj.sync();
+
+        if (options.log_gc) std.debug.print("<c array>\n", .{});
+
+        return obj;
+    }
+
+    pub fn deinit(self: *Self, vm: *Vm) void {
+        switch (self.storage) {
+            .owned => |*l| l.deinit(vm.gc_alloc),
+            .borrowed => {},
+        }
+        vm.gc_alloc.destroy(self);
+    }
+
+    // Api
+    pub fn call(self: *Self, vm: *Vm, stack: []Value, fn_index: usize) ?Value {
+        return funcs[fn_index](self, vm, stack);
+    }
+
+    pub const _defapi_push: ObjFnTypeInfo = .{
+        .params = &.{.{ .name = "value", .ty = .generic }},
+        .return_type = .void,
+    };
+    pub fn _api_push(self: *Self, vm: *Vm, stack: []Value) ?Value {
+        self.storage.owned.ensureUnusedCapacity(vm.gc_alloc, self.elem_size) catch oom();
+        self.pushValueAssumeCapacity(stack[0]);
+        self.count += 1;
+        self.sync();
+
+        return null;
+    }
+
+    pub const _defapi_pop: ObjFnTypeInfo = .{ .params = &.{}, .return_type = .generic };
+    pub fn _api_pop(self: *Self, vm: *Vm, _: []Value) ?Value {
+        const ptr = self.getPtr(self.count - 1);
+        const value = readFfiValue(vm, ptr, self.elem_type, true, null);
+
+        self.count -= 1;
+        _ = self.storage.owned.shrinkRetainingCapacity(self.count * self.elem_size);
+        self.sync();
+
+        return value;
+    }
+
+    pub const _defapi_len: ObjFnTypeInfo = .{ .params = &.{}, .return_type = .int, .attr1 = true };
+    pub fn _api_len(self: *Self, _: *Vm, _: []Value) ?Value {
+        return .makeInt(@intCast(self.count));
     }
 };
 
@@ -526,6 +709,7 @@ pub const FfiFn = struct {
                     const slot: *[*:0]u8 = @ptrCast(@alignCast(self.bytes[off..][0..@sizeOf(*[*:0]u8)]));
                     slot.* = cstr.ptr;
                 },
+                .array => self.writeValue(off, usize, @intFromPtr(val.obj.as(CArray).data.ptr)),
                 .structure => {
                     const raw = val.obj.as(CStructure).bytes;
                     @memcpy(self.bytes[off..][0..raw.len], raw);
@@ -574,7 +758,7 @@ pub const FfiFn = struct {
 
                 return .makeObj(cstruct.asObj());
             },
-            .string, .enum_tag, .pointer => @panic("can't return those type from C function yet"),
+            .array, .string, .enum_tag, .pointer => @panic("can't return those type from C function yet"),
         };
     }
 
@@ -702,6 +886,94 @@ pub const Structure = struct {
     }
 };
 
+inline fn readValue(ptr: [*]u8, T: type) T {
+    return @as(*const T, @ptrCast(@alignCast(ptr))).*;
+}
+
+fn readFfiValue(vm: *Vm, ptr: [*]u8, ty: ffi.Type, dup: bool, sym_index: ?usize) Value {
+    return switch (ty) {
+        .bool => .makeBool(readValue(ptr, u8) == @intFromBool(true)),
+        .u8 => .makeInt(readValue(ptr, u8)),
+        .int => .makeInt(readValue(ptr, c_int)),
+        .uint => .makeInt(readValue(ptr, c_uint)),
+        .f32 => .makeFloat(readValue(ptr, f32)),
+        .structure => {
+            const sym_type = vm.state.artifacts.get(.c_structure, sym_index.?);
+
+            // Avoid pushing to tmp root
+            const bytes = if (dup)
+                vm.gc_alloc.dupe(u8, ptr[0..sym_type.ffi_type.*.size]) catch oom()
+            else
+                ptr[0..sym_type.ffi_type.*.size];
+
+            var cstruct = Obj.allocate(vm, CStructure, undefined);
+            cstruct.parent = sym_type;
+            cstruct.bytes = bytes;
+            cstruct.owned = dup;
+
+            return .makeObj(cstruct.asObj());
+        },
+        else => @panic("type not yet supported in extern structure"),
+    };
+}
+
+inline fn writeValue(ptr: [*]u8, T: type, value: T) void {
+    @as(*T, @ptrCast(@alignCast(ptr))).* = value;
+}
+
+fn setFfiValue(ptr: [*]u8, ty: ffi.Type, value: Value) void {
+    switch (ty) {
+        .bool => writeValue(ptr, u8, @intCast(@intFromBool(value.bool))),
+        .u8 => writeValue(ptr, u8, @intCast(value.int)),
+        .int => writeValue(ptr, c_int, @intCast(value.int)),
+        .uint => writeValue(ptr, c_uint, @intCast(value.int)),
+        .f32 => writeValue(ptr, f32, @floatCast(value.float)),
+        .pointer => {
+            if (value == .null) {
+                writeValue(ptr, usize, 0);
+            } else {
+                writeValue(ptr, usize, @intFromPtr(value.obj.as(RawPointer).child));
+            }
+        },
+        .structure => @memcpy(ptr, value.obj.as(CStructure).bytes),
+        else => @panic("type not yet supported in extern structure"),
+    }
+}
+
+fn printFfiValue(
+    ptr: [*]u8,
+    ty: ffi.Type,
+    index: usize,
+    artifacts: *const Artifacts,
+    writer: *Writer,
+    structure: ?*const Artifacts.CStructure,
+) void {
+    errdefer oom();
+    try switch (ty) {
+        .bool => writer.print("{}", .{readValue(ptr, u8) == @intFromBool(true)}),
+        .u8 => writer.print("{}", .{readValue(ptr, u8)}),
+        .int => writer.print("{}", .{readValue(ptr, c_int)}),
+        .uint => writer.print("{}", .{readValue(ptr, c_uint)}),
+        .f32 => writer.print("{}", .{readValue(ptr, f32)}),
+        .structure => {
+            const sym_index = structure.?.field_structs.get(index).?;
+            const sym_type = artifacts.get(.c_structure, sym_index);
+            var cstruct = CStructure{
+                .obj = .{ .kind = .fromType(CStructure), .next = null, .type_id = undefined },
+                .parent = sym_type,
+                .bytes = ptr[0..sym_type.ffi_type.*.size],
+                .owned = false,
+            };
+
+            try cstruct.asObj().print(artifacts, writer);
+        },
+        .array => {
+            @panic("TODO");
+        },
+        else => @panic("type not yet supported in printing ffi value"),
+    };
+}
+
 pub const CStructure = struct {
     obj: Obj,
     bytes: []u8,
@@ -736,95 +1008,30 @@ pub const CStructure = struct {
         return obj;
     }
 
-    pub fn getField(self: *const Self, vm: *Vm, index: usize, dup: bool) Value {
-        const off = self.parent.offsets[index];
-        const ty = self.parent.field_types[index];
-        const ptr = self.bytes.ptr + off;
-
-        return switch (ty) {
-            .bool => .makeBool(readValue(ptr, u8) == @intFromBool(true)),
-            .u8 => .makeInt(readValue(ptr, u8)),
-            .int => .makeInt(readValue(ptr, c_int)),
-            .uint => .makeInt(readValue(ptr, c_uint)),
-            .f32 => .makeFloat(readValue(ptr, f32)),
-            .structure => {
-                const sym_index = self.parent.field_structs.get(index).?;
-                const sym_type = vm.state.artifacts.get(.c_structure, sym_index);
-
-                // Avoid pushing to tmp root
-                const bytes = if (dup)
-                    vm.gc_alloc.dupe(u8, ptr[0..sym_type.ffi_type.*.size]) catch oom()
-                else
-                    ptr[0..sym_type.ffi_type.*.size];
-
-                var cstruct = Obj.allocate(vm, Self, undefined);
-                cstruct.parent = sym_type;
-                cstruct.bytes = bytes;
-                cstruct.owned = dup;
-
-                return .makeObj(cstruct.asObj());
-            },
-            else => @panic("type not yet supported in extern structure"),
+    fn getPtrAndType(self: *const Self, index: usize) struct { ptr: [*]u8, ty: ffi.Type } {
+        return .{
+            .ptr = self.bytes.ptr + self.parent.offsets[index],
+            .ty = self.parent.field_types[index],
         };
+    }
+
+    pub fn getField(self: *const Self, vm: *Vm, index: usize, dup: bool) Value {
+        const info = self.getPtrAndType(index);
+        const sym_index = if (info.ty == .structure)
+            self.parent.field_structs.get(index).?
+        else
+            null;
+        return readFfiValue(vm, info.ptr, info.ty, dup, sym_index);
     }
 
     pub fn logField(self: *const Self, index: usize, artifacts: *const Artifacts, writer: *Writer) void {
-        const off = self.parent.offsets[index];
-        const ty = self.parent.field_types[index];
-        const ptr = self.bytes.ptr + off;
-
-        errdefer oom();
-        try switch (ty) {
-            .bool => writer.print("{}", .{readValue(ptr, u8) == @intFromBool(true)}),
-            .u8 => writer.print("{}", .{readValue(ptr, u8)}),
-            .int => writer.print("{}", .{readValue(ptr, c_int)}),
-            .uint => writer.print("{}", .{readValue(ptr, c_uint)}),
-            .f32 => writer.print("{}", .{readValue(ptr, f32)}),
-            .structure => {
-                const sym_index = self.parent.field_structs.get(index).?;
-                const sym_type = artifacts.get(.c_structure, sym_index);
-                var cstruct = Self{
-                    .obj = .{ .kind = .fromType(Self), .next = null, .type_id = undefined },
-                    .parent = sym_type,
-                    .bytes = ptr[0..sym_type.ffi_type.*.size],
-                    .owned = false,
-                };
-
-                try cstruct.asObj().print(artifacts, writer);
-            },
-            else => @panic("type not yet supported in extern structure"),
-        };
-    }
-
-    inline fn readValue(ptr: [*]u8, T: type) T {
-        return @as(*const T, @ptrCast(@alignCast(ptr))).*;
+        const info = self.getPtrAndType(index);
+        printFfiValue(info.ptr, info.ty, index, artifacts, writer, self.parent);
     }
 
     pub fn setField(self: *Self, index: usize, value: Value) void {
-        const off = self.parent.offsets[index];
-        const ty = self.parent.field_types[index];
-        const ptr = self.bytes.ptr + off;
-
-        switch (ty) {
-            .bool => writeValue(ptr, u8, @intCast(@intFromBool(value.bool))),
-            .u8 => writeValue(ptr, u8, @intCast(value.int)),
-            .int => writeValue(ptr, c_int, @intCast(value.int)),
-            .uint => writeValue(ptr, c_uint, @intCast(value.int)),
-            .f32 => writeValue(ptr, f32, @floatCast(value.float)),
-            .pointer => {
-                if (value == .null) {
-                    writeValue(ptr, usize, 0);
-                } else {
-                    writeValue(ptr, usize, @intFromPtr(value.obj.as(RawPointer).child));
-                }
-            },
-            .structure => @memcpy(ptr, value.obj.as(CStructure).bytes),
-            else => @panic("type not yet supported in extern structure"),
-        }
-    }
-
-    inline fn writeValue(ptr: [*]u8, T: type, value: T) void {
-        @as(*T, @ptrCast(@alignCast(ptr))).* = value;
+        const info = self.getPtrAndType(index);
+        setFfiValue(info.ptr, info.ty, value);
     }
 
     pub fn asObj(self: *Self) *Obj {
@@ -1253,6 +1460,7 @@ pub const RawPointer = struct {
 pub fn deepCopy(self: *Obj, vm: *Vm) *Obj {
     return switch (self.kind) {
         .array => self.as(Array).deepCopy(vm).asObj(),
+        .c_array => self.as(CArray).deepCopy(vm).asObj(),
         .@"error", .@"union" => self.as(Union).deepCopy(vm).asObj(),
         .structure => self.as(Structure).deepCopy(vm).asObj(),
         .c_structure => self.as(CStructure).deepCopy(vm).asObj(),
@@ -1277,6 +1485,7 @@ pub fn deepCopy(self: *Obj, vm: *Vm) *Obj {
 pub fn destroy(self: *Obj, vm: *Vm) void {
     switch (self.kind) {
         .array => self.as(Array).deinit(vm),
+        .c_array => self.as(CArray).deinit(vm),
         .box => self.as(Box).deinit(vm),
         .closure => self.as(Closure).deinit(vm),
         .@"enum" => self.as(Enum).deinit(vm),
@@ -1328,6 +1537,15 @@ pub fn print(self: *Obj, artifacts: *const Artifacts, writer: *Writer) Writer.Er
             for (array.values, 0..) |val, i| {
                 val.print(artifacts, writer);
                 if (i < array.values.len - 1) try writer.writeAll(", ");
+            }
+            try writer.writeAll("]");
+        },
+        .c_array => {
+            const array = self.as(CArray);
+            try writer.writeAll("[");
+            for (0..array.count) |i| {
+                array.logValue(i, artifacts, writer);
+                if (i < array.count - 1) try writer.writeAll(", ");
             }
             try writer.writeAll("]");
         },

@@ -11,7 +11,7 @@ const misc = @import("misc");
 const Interner = misc.Interner;
 const InternerIdx = Interner.Index;
 const ConstIdx = @import("ConstantInterner.zig").ConstIdx;
-const Set = misc.Set;
+const AutoSet = misc.AutoSet;
 const oom = misc.oom;
 
 pub const MapNameType = ArrayMap(InternerIdx, *const Type);
@@ -40,6 +40,7 @@ pub const Type = union(enum) {
     null,
     range,
     array: Array,
+    c_array: CArray,
     @"enum": Enum,
     error_union: ErrorUnion,
     function: Function,
@@ -94,6 +95,10 @@ pub const Type = union(enum) {
 
             return .{ dep, child };
         }
+    };
+
+    pub const CArray = struct {
+        child: *const Type,
     };
 
     pub const Loc = struct {
@@ -381,7 +386,7 @@ pub const Type = union(enum) {
         switch (self) {
             .any, .void, .int, .float, .bool, .str, .null => {},
             .u8, .uint, .rawptr => {},
-            .array => |ty| ty.child.hash(allocator, hasher),
+            inline .array, .c_array => |ty| ty.child.hash(allocator, hasher),
             .@"enum" => |*ty| {
                 if (ty.loc) |loc| {
                     hashLoc(hasher, loc);
@@ -412,22 +417,17 @@ pub const Type = union(enum) {
             .module => |interned| hasher.update(asBytes(&interned)),
             .optional => |child| child.hash(allocator, hasher),
             .range => {},
-            .pointer => |p| {
+            inline .pointer, .slice => |p| {
                 p.child.hash(allocator, hasher);
                 hasher.update(asBytes(&p.is_const));
             },
-            .slice => |s| {
-                s.child.hash(allocator, hasher);
-                hasher.update(asBytes(&s.is_const));
-            },
-            .structure => |ty| hashLoc(hasher, ty.loc),
-            .trait => |ty| hashLoc(hasher, ty.loc),
+            inline .structure, .trait => |ty| hashLoc(hasher, ty.loc),
             .@"union" => |*ty| {
                 hasher.update(asBytes(&ty.is_err));
                 hashLoc(hasher, ty.loc);
             },
             .inline_union => |u| {
-                var set = Set(*const Type).fromSlice(allocator, u.types) catch oom();
+                var set = AutoSet(*const Type).fromSlice(allocator, u.types) catch oom();
                 defer set.deinit(allocator);
 
                 // We sort as we want equality between for ex: int|bool and bool|int
@@ -465,6 +465,11 @@ pub const Type = union(enum) {
                 } else {
                     try w.writeAll(ty.child.toString(allocator, interner, mod_name, full));
                 }
+            },
+            .c_array => |ty| {
+                errdefer oom();
+                try w.writeAll("[c]");
+                try w.writeAll(ty.child.toString(allocator, interner, mod_name, full));
             },
             .@"enum" => |ty| {
                 // If symbol is defnined in current mod/file, don't repeat the module
@@ -539,12 +544,12 @@ pub const Type = union(enum) {
 };
 
 pub const TypeId = u16;
-pub const TypeIds = Set(*const Type);
+pub const TypeIds = AutoSet(*const Type);
 
 pub const TypeInterner = struct {
     arena: std.heap.ArenaAllocator,
     interned: Map(u64, *Type),
-    ids: Set(*const Type),
+    ids: AutoSet(*const Type),
     cache: Cache,
 
     const scalar_list: []const Type = &.{

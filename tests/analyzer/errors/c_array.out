@@ -1,0 +1,2 @@
+type_not_packable, []str
+type_not_packable, []Foo

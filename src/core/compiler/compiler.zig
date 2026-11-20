@@ -36,7 +36,7 @@ pub const CompilationUnit = struct {
     instr_lines: []const usize,
     constants: []const Constant,
     line: usize,
-    compiled_constants: misc.Set(usize),
+    compiled_constants: misc.AutoSet(usize),
     render: bool,
 
     const Self = @This();
@@ -333,6 +333,7 @@ const Compiler = struct {
             .bound_method => |data| self.boundMethod(data),
             .@"break" => |data| self.breakInstr(data),
             .call => |*data| self.call(data),
+            .c_array => |data| self.cArray(data),
 
             .constant => |data| self.constant(data.index, self.module, true),
             .@"continue" => |data| self.continueInstr(data),
@@ -426,7 +427,11 @@ const Compiler = struct {
     fn arrayAssign(self: *Self, data: Instruction.Indexing) Error!void {
         try self.compileInstr(data.expr);
         try self.compileInstr(data.index);
-        self.writeOp(.array_set);
+        if (data.kind == .c_array) {
+            self.writeOp(.c_array_set);
+        } else {
+            self.writeOp(.array_set);
+        }
     }
 
     fn assignment(self: *Self, data: *const Instruction.Assignment) Error!void {
@@ -668,6 +673,7 @@ const Compiler = struct {
         self.writeOpAndByte(
             switch (data.kind) {
                 .array, .slice => .call_array,
+                .c_array => .call_c_array,
                 .string => .call_string,
             },
             @intCast(data.fn_index),
@@ -703,6 +709,12 @@ const Compiler = struct {
         self.artifacts.set(.function, index, compiler.function);
 
         return compiler.end();
+    }
+
+    fn cArray(self: *Self, data: Instruction.CArray) Error!void {
+        try self.compileInstr(data.value);
+        const index = self.artifacts.addType(self.alloc, data.elem_type);
+        self.writeOpAndByte(.c_array, @intCast(index));
     }
 
     fn fnDecl(self: *Self, data: *const Instruction.FnDecl) Error!void {
@@ -1039,10 +1051,12 @@ const Compiler = struct {
         const op: OpCode = switch (data.index_kind) {
             .scalar => switch (data.kind) {
                 .array, .slice => if (self.state.dup) .index_arr_dup else .index_arr,
+                .c_array => .index_c_arr,
                 .str => .index_str,
             },
             .range => switch (data.kind) {
                 .array => .index_range_arr,
+                .c_array => .index_range_c_arr,
                 .slice => .slice_arr,
                 .str => .index_range_str,
             },
@@ -1213,6 +1227,7 @@ const Compiler = struct {
                     .scalar => .ptr_array_item,
                     .range => switch (a.kind) {
                         .array, .slice => .slice_arr,
+                        .c_array => .slice_c_arr,
                         .str => @panic("not yet implemented"),
                     },
                 };

@@ -2,6 +2,7 @@ const Writer = @import("std").Io.Writer;
 
 pub const ParserMsg = union(enum) {
     already_in_extern,
+    array_type_not_c_ident: struct { found: []const u8 },
     cant_chain_op,
     default_value_self,
     empty_error_set,
@@ -77,6 +78,7 @@ pub const ParserMsg = union(enum) {
     pub fn getMsg(self: Self, writer: *Writer) !void {
         try switch (self) {
             .already_in_extern => writer.writeAll("already in an 'extern' context"),
+            .array_type_not_c_ident => writer.writeAll("wrong array type syntax"),
             .cant_chain_op => writer.writeAll("can't chain this operator"),
             .default_value_self => writer.writeAll("can't assign a default value to 'self'"),
             .empty_error_set => writer.writeAll("error set can't be empty"),
@@ -151,6 +153,7 @@ pub const ParserMsg = union(enum) {
     pub fn getHelp(self: Self, writer: *Writer) !void {
         try switch (self) {
             .already_in_extern => writer.writeAll("keyword 'extern' is redundant in this scope"),
+            .array_type_not_c_ident => |e| writer.print("expect either 'c', '*', '&', '*c' or '&c' inside brackets, found: '{s}'", .{e.found}),
             .cant_chain_op => writer.writeAll("if using comparisons, split them with 'and' and 'or' operators"),
             .default_value_self => writer.writeAll(
                 "'self' is the only parameter than can't have a default value, as it's value is infered by the compiler",

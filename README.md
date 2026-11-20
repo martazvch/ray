@@ -115,7 +115,7 @@ The language spec is a work in progress, but covers current syntax, semantics, a
 
 ## Build from source
 
-Requires [Zig](https://ziglang.org/) `0.16.0`.
+Requires [Zig](https://ziglang.org/) `0.17.1`.
 ```sh
 git clone https://github.com/martazvch/ray.git
 cd ray

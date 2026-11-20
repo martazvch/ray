@@ -31,6 +31,8 @@ pub const OpCode = enum(u8) {
     add_float,
     array_new,
     array_set,
+    c_array_set,
+    c_array,
     arr_to_slice,
 
     binary_and,
@@ -57,6 +59,8 @@ pub const OpCode = enum(u8) {
     call_virtual,
     /// Calls a method on an array
     call_array,
+    /// Calls a method on a c array
+    call_c_array,
     /// Calls a method on a string
     call_string,
 
@@ -93,7 +97,9 @@ pub const OpCode = enum(u8) {
     gt_int,
 
     index_arr,
+    index_c_arr,
     index_range_arr,
+    index_range_c_arr,
     index_arr_dup,
     index_str,
     index_range_str,
@@ -167,6 +173,7 @@ pub const OpCode = enum(u8) {
     set_local,
     set_local_box,
     slice_arr,
+    slice_c_arr,
     store_blk_val,
     str_cat,
     str_mul,

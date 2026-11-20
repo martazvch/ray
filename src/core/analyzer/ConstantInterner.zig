@@ -10,7 +10,7 @@ const ModIdx = @import("../pipeline/ModuleManager.zig").Index;
 const misc = @import("misc");
 const oom = misc.oom;
 
-hashes: misc.Set(u64),
+hashes: misc.AutoSet(u64),
 constants: ArrayList(Constant),
 
 const Self = @This();

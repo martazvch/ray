@@ -1,0 +1,7 @@
+struct Foo {}
+
+fn main() {
+    a: [c]str = ["Tom"]
+    b: [c]Foo = [Foo{}]
+}
+

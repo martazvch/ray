@@ -1,0 +1,7 @@
+extern "array" fn printArr(arr: [c]int, count: int)
+
+extern struct Foo {
+    x: float,
+    y: int,
+}
+extern "array" fn printArrStruct(arr: [c]Foo, count: int)

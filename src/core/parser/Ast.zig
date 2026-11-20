@@ -116,7 +116,7 @@ pub const Type = union(enum) {
     @"union": []const *Type,
     self: TokenIndex,
 
-    pub const ArrayKind = enum { array, slice, const_slice };
+    pub const ArrayKind = enum { array, c_array, slice, const_slice };
     pub const Fn = struct {
         params: []*Type,
         return_type: ?*Type,

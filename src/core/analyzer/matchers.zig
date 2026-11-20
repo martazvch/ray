@@ -16,7 +16,7 @@ const misc = @import("misc");
 const oom = misc.oom;
 const Interner = misc.Interner;
 const RangeSet = misc.RangeSet;
-const Set = misc.Set;
+const Set = misc.AutoSet;
 
 pub const Enum = struct {
     proto: Type.Union.Proto,

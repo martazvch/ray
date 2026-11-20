@@ -1,0 +1,7 @@
+extern "cmod" fn printArr(arr: [c]int, count: int)
+
+extern struct Foo {
+    x: float,
+    y: int,
+}
+extern "cmod" fn printArrStruct(arr: [c]Foo, count: int)

@@ -34,6 +34,7 @@ pub const Instruction = struct {
         bound_method: BoundMethod,
         @"break": Break,
         call: Call,
+        c_array: CArray,
         @"continue": Continue,
         constant: Constant,
         deref: Index,
@@ -158,6 +159,10 @@ pub const Instruction = struct {
         module: ModIndex,
         kind: CallKind,
     };
+    pub const CArray = struct {
+        value: Index,
+        elem_type: ffi.Type,
+    };
     pub const Arg = union(enum) {
         instr: Index,
         default: struct {
@@ -224,7 +229,7 @@ pub const Instruction = struct {
         kind: Kind,
         index_kind: IndexKind,
 
-        pub const Kind = enum { array, slice, str };
+        pub const Kind = enum { array, c_array, slice, str };
         pub const IndexKind = enum { scalar, range };
     };
     pub const If = struct {
@@ -273,7 +278,7 @@ pub const Instruction = struct {
         fn_index: usize,
         kind: Kind,
 
-        pub const Kind = enum { array, slice, string };
+        pub const Kind = enum { array, c_array, slice, string };
     };
     pub const Range = struct {
         start: ?Index,

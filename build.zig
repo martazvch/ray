@@ -187,6 +187,7 @@ pub fn build(b: *std.Build) !void {
 
     // C module needs to build dynamic library
     buildC(b, test_step, "cmodule", "cmodule.c", target, optimize);
+    buildC(b, test_step, "array", "array.c", target, optimize);
 
     run_tester.addPassthruArgs();
     test_step.dependOn(&run_tester.step);

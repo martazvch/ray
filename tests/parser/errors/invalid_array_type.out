@@ -1,4 +1,4 @@
 missing_bracket_array_type
 expect_name, type
-missing_bracket_array_type
+array_type_not_c_ident, int
 missing_paren_array_type

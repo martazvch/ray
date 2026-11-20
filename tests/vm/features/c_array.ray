@@ -1,0 +1,18 @@
+use data.cmodule.array as c
+
+fn main() {
+    a: [c]int = [1, 2, 3]
+    a[1] = 22
+    print(a[2])
+    print(a[0..2])
+    print(*a[0..2])
+    c.printArr(a, a.len())
+    print(a)
+
+    foos: [c]c.Foo = [
+        c.Foo{ x = 5.2, y = 8 },
+        c.Foo{ x = 9.5, y = 98 },
+    ]
+    c.printArrStruct(foos, foos.len())
+}
+

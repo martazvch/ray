@@ -8,6 +8,7 @@ fn oom() noreturn {
 
 pub const Fn = *const fn () callconv(.c) void;
 pub const Cif = libffi.ffi_cif;
+pub const RawFfiType = libffi.ffi_type;
 pub const FfiType = [*c]libffi.ffi_type;
 const arg = libffi.ffi_arg;
 
@@ -37,6 +38,7 @@ pub const Type = union(enum) {
     string,
     enum_tag,
     pointer,
+    array: *Type,
     structure: []const Type,
 
     pub fn ffi(self: Type, alloc: Allocator) FfiType {
@@ -51,6 +53,7 @@ pub const Type = union(enum) {
             .string => Pointer,
             .enum_tag => Int,
             .pointer => Pointer,
+            .array => Pointer,
             .structure => |fields| {
                 const ffi_type = alloc.create(libffi.ffi_type) catch oom();
 
@@ -80,6 +83,63 @@ pub const Type = union(enum) {
     pub fn returnSize(self: Type, alloc: Allocator) usize {
         return @max(self.ffi(alloc).*.size, @sizeOf(arg));
     }
+
+    pub fn hash(self: Type, hasher: anytype) void {
+        if (@typeInfo(@TypeOf(hasher)) != .pointer) {
+            @compileError("You must pass a pointer to a haser");
+        }
+        if (!@hasDecl(@TypeOf(hasher.*), "update")) {
+            @compileError("Hasher must have an 'update' method");
+        }
+
+        hasher.update(std.mem.asBytes(&@backingInt(self)));
+
+        switch (self) {
+            .array => |child| child.hash(hasher),
+            .structure => |types| {
+                // So that 'struct{ struct{int}, int }' and 'struct{ struct{int, int} }' are different
+                hasher.update(std.mem.asBytes(&types.len));
+
+                for (types) |t| {
+                    t.hash(hasher);
+                }
+            },
+            else => {},
+        }
+    }
+
+    pub fn eql(self: Type, other: Type) bool {
+        if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
+
+        return switch (self) {
+            .structure => |self_struct| {
+                const other_struct = other.structure;
+
+                if (self_struct.len != other_struct.len) {
+                    return false;
+                }
+                for (self_struct, other_struct) |x, y| {
+                    if (!x.eql(y)) return false;
+                }
+
+                return true;
+            },
+            else => true,
+        };
+    }
+
+    pub const HashContext = struct {
+        pub fn hash(_: HashContext, ty: Type) u32 {
+            var hasher = std.hash.Wyhash.init(0);
+            ty.hash(&hasher);
+
+            return @truncate(hasher.final());
+        }
+
+        pub fn eql(_: HashContext, ty1: Type, ty2: Type, _: usize) bool {
+            return ty1.eql(ty2);
+        }
+    };
 };
 
 pub fn sliceToFfi(alloc: Allocator, types: []const Type) []FfiType {
