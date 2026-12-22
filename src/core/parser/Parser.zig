@@ -586,6 +586,7 @@ fn fnParams(self: *Self, is_closure: bool) Error![]Ast.VarDecl {
 }
 
 fn selfPointer(self: *Self, ty: *Ast.Type, is_const: bool) Error!void {
+    // TODO: error
     try self.expect(.self, undefined);
     const child = self.allocator.create(Ast.Type) catch oom();
     child.* = .{ .self = self.token_idx - 1 };
@@ -978,7 +979,10 @@ fn parseScalarType(self: *Self) Error!*Ast.Type {
     }
     // Optional
     else if (self.match(.question_mark)) {
-        ty.* = .{ .optional = .{ .token = self.token_idx - 1, .child = try self.parseType() } };
+        ty.* = .{ .optional = .{
+            .token = self.token_idx - 1,
+            .child = try self.parseType(),
+        } };
     }
     // Pointer
     else if (self.match(.star)) {
@@ -987,6 +991,12 @@ fn parseScalarType(self: *Self) Error!*Ast.Type {
             .child = try self.parseType(),
             .is_const = false,
         } };
+    }
+    // Parametric type
+    else if (self.match(.dollar)) {
+        ty.* = .{
+            .parametric = try self.parseType(),
+        };
     }
     // Const pointer
     else if (self.match(.ampersand)) {

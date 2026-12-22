@@ -87,6 +87,7 @@ pub const Token = struct {
         @"continue",
         @"defer",
         do,
+        dollar,
         dot,
         dot_dot,
         dot_dot_dot,
@@ -402,6 +403,10 @@ pub fn next(self: *Self) Token {
                     self.string_start = self.index;
                     self.modes.append(self.allocator, .string) catch oom();
                     continue :state .string;
+                },
+                '$' => {
+                    self.advance();
+                    res.tag = .dollar;
                 },
                 '&' => {
                     self.advance();
@@ -1016,7 +1021,7 @@ test "numbers" {
 test "tokens" {
     var lexer = Self.init(std.testing.allocator);
     defer lexer.deinit();
-    lexer.lex("(){}.:,=!< ><= >= !=+-*/ += -= *= /= [] @ % %= !! ? ?? & | ~ ^ << >> &= |= ^= <<= >>=");
+    lexer.lex("(){}.:,=!< ><= >= !=+-*/ += -= *= /= [] @ % %= !! ? ?? & | ~ ^ << >> &= |= ^= <<= >>= $");
 
     const res = [_]Token.Tag{
         .left_paren,      .right_paren, .left_brace,   .right_brace,     .dot,                   .colon,
@@ -1025,7 +1030,7 @@ test "tokens" {
         .plus_equal,      .minus_equal, .star_equal,   .slash_equal,     .left_bracket,          .right_bracket,
         .at,              .modulo,      .modulo_equal, .bang_bang,       .question_mark,         .question_mark_question_mark,
         .ampersand,       .pipe,        .tilde,        .hat,             .less_less,             .greater_greater,
-        .ampersand_equal, .pipe_equal,  .hat_equal,    .less_less_equal, .greater_greater_equal,
+        .ampersand_equal, .pipe_equal,  .hat_equal,    .less_less_equal, .greater_greater_equal, .dollar,
     };
 
     for (0..res.len) |i| {

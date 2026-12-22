@@ -354,6 +354,7 @@ fn renderType(self: *Self, typ: ?*Ast.Type) Error![]const u8 {
             } else try w.writeAll("void");
         },
         .optional => |t| try w.print("?{s}", .{try self.renderType(t.child)}),
+        .parametric => |t| try w.print("${s}", .{try self.renderType(t)}),
         .pointer => |t| try w.print("&{s}", .{try self.renderType(t.child)}),
         .scalar => |t| try w.writeAll(self.ast.toSource(t)),
         .@"union" => |types| {

@@ -115,6 +115,7 @@ pub const Type = union(enum) {
     scalar: TokenIndex,
     @"union": []const *Type,
     self: TokenIndex,
+    parametric: *Type,
 
     pub const ArrayKind = enum { array, c_array, slice, const_slice };
     pub const Fn = struct {
@@ -469,6 +470,11 @@ pub fn getSpan(self: *const @This(), anynode: anytype) Span {
             .optional => |t| .{
                 .start = t.token,
                 .end = self.getSpan(t.child).end,
+            },
+            .parametric => |t| {
+                var span = self.getSpan(t);
+                span.start -= 1;
+                return span;
             },
             .pointer => |t| .{
                 .start = t.token,
