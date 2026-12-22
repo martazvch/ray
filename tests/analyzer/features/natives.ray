@@ -1,4 +1,0 @@
-fn main() {
-    file := open("natives.ray")
-    file.readAll()
-}

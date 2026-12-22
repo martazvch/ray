@@ -401,7 +401,7 @@ fn getField(self: *Self, data: Instruction.Field) void {
 
 fn fnDeclaration(self: *Self, data: *const Instruction.FnDecl) void {
     const fn_name = if (data.name) |idx| self.interner.getKey(idx).? else "";
-    self.indentAndPrintSlice("[Function declaration {s}{s}]", .{ fn_name, if (data.returns) ", returns" else "" });
+    self.indentAndPrintSlice("[Function declaration {s}]", .{fn_name});
 
     self.indent_level += 1;
     defer self.indent_level -= 1;

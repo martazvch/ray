@@ -701,11 +701,6 @@ const Compiler = struct {
             try compiler.compileInstr(instr);
         }
 
-        // If the function doesn't return by itself, we emit one naked return
-        if (!data.returns) {
-            compiler.writeOp(.ret_naked);
-        }
-
         self.artifacts.set(.function, index, compiler.function);
 
         return compiler.end();

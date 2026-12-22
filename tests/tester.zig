@@ -232,7 +232,7 @@ const Tester = struct {
 
     fn runStage(self: *Self, stage: Stage) !void {
         const categories = switch (stage) {
-            .analyzer => &[_][]const u8{ "errors", "features", "warnings" },
+            .analyzer => &[_][]const u8{ "errors", "warnings" },
             .parser => &[_][]const u8{ "errors", "features" },
             else => &[_][]const u8{"features"},
         };

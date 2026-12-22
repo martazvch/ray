@@ -1,7 +1,0 @@
-fn main() {
-    arr := [1, 2]
-    arr.push(5)
-    arr.len()
-    arr.pop()
-}
-

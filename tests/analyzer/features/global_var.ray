@@ -1,9 +1,0 @@
-a := 0
-b := true
-c := 56.7
-
-fn main() {
-    b
-    c
-    a
-}

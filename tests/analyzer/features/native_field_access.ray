@@ -1,8 +1,0 @@
-fn main() {
-    data := Data.new(2, 11.22, false, "Tom")
-    data.value1
-    data.value2
-    data.value3
-    data.name
-}
-

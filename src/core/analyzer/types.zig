@@ -47,6 +47,7 @@ pub const Type = union(enum) {
     inline_union: InlineUnion,
     module: InternerIdx,
     optional: *const Type,
+    parametric: InternerIdx,
     pointer: Pointer,
     slice: Slice,
     structure: Structure,
@@ -416,6 +417,7 @@ pub const Type = union(enum) {
             },
             .module => |interned| hasher.update(asBytes(&interned)),
             .optional => |child| child.hash(allocator, hasher),
+            .parametric => |interned| hasher.update(asBytes(&interned)),
             .range => {},
             inline .pointer, .slice => |p| {
                 p.child.hash(allocator, hasher);
@@ -505,6 +507,9 @@ pub const Type = union(enum) {
             },
             .optional => |opt| {
                 w.print("?{s}", .{opt.toString(allocator, interner, mod_name, full)}) catch oom();
+            },
+            .parametric => |child| {
+                w.print("${s}", .{interner.getKey(child).?}) catch oom();
             },
             .pointer => |p| {
                 w.print("{s}{s}", .{

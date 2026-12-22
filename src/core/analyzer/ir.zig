@@ -200,7 +200,6 @@ pub const Instruction = struct {
         body: []const Index,
         defaults: []const Index,
         captures: []const Capture,
-        returns: bool,
 
         pub const Capture = struct { index: usize, local: bool };
     };

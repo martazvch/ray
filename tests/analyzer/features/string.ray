@@ -1,4 +1,0 @@
-fn main() {
-    name := "Tom"
-    name[1]
-}

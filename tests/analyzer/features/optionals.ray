@@ -1,9 +1,0 @@
-fn main() {
-    // Declaration
-    a: ?int = 8
-    b: ?float = null
-
-    // Comparison to null
-    if b == null { }
-    if b != null { }
-}

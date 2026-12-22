@@ -637,6 +637,7 @@ const FnDeclRes = struct { instr: usize, sym: LexScope.Symbol };
 
 fn fnDeclaration(self: *Self, node: *const Ast.FnDecl, ctx: *Context) Error!FnDeclRes {
     const name_text = name: {
+        // Operator overloading for unary '-'
         if (self.ast.token_tags[node.name] == .minus)
             break :name if (node.params.len == 1)
                 "-."
@@ -681,7 +682,7 @@ fn endRayFnDecl(
     const span = self.ast.getSpan(node);
     var body: ArrayList(InstrIndex) = .empty;
 
-    const captures, const params, const returns = info: {
+    const captures, const params = info: {
         errdefer _ = self.scope.close();
 
         const captures = try self.loadFunctionCaptures(&node.meta.captures);
@@ -696,13 +697,10 @@ fn endRayFnDecl(
 
         const prev_fn_type = ctx.setAndGetPrevious(.fn_type, ty);
         defer ctx.fn_type = prev_fn_type;
+        try self.fnBody(node.body, fn_type, &body, span, ctx);
 
-        const returns = try self.fnBody(node.body, fn_type, &body, span, ctx);
-        break :info .{ captures, params, returns };
+        break :info .{ captures, params };
     };
-
-    const popped_scope = self.scope.close();
-    self.addDeferredInstr(&body, popped_scope.deferred);
 
     // If it's a closure, it lives on the stack at runtime
     if (captures.len > 0) {
@@ -724,7 +722,6 @@ fn endRayFnDecl(
                 .body = body.toOwnedSlice(self.alloc) catch oom(),
                 .defaults = params.defaults,
                 .captures = captures,
-                .returns = returns,
             } },
             span.start,
         ),
@@ -889,6 +886,7 @@ const Params = struct {
     decls: AutoArrayHashMapUnmanaged(InternerIdx, Type.Function.Parameter),
     defaults: []const InstrIndex,
     is_method: bool,
+    is_parametric: bool,
 };
 
 fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
@@ -896,6 +894,7 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
     decls.ensureTotalCapacity(self.alloc, params.len) catch oom();
 
     var is_method = false;
+    var is_parametric = false;
     var defaults: ArrayList(InstrIndex) = .empty;
 
     for (params, 0..) |p, i| {
@@ -911,10 +910,15 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
 
         var const_index: ?ConstIdx = null;
         var param_res = try self.checkAndGetTypeInfo(p.typ, ctx);
+        is_parametric = is_parametric or param_res.type.is(.parametric);
 
         if (p.value) |val| {
             if (ctx.in_trait) {
                 return self.err(.trait_default_value, span);
+            }
+            if (param_res.type.is(.parametric)) {
+                // TODO: Error
+                @panic("Can't have default value with parametric types");
             }
 
             const value_res, const constant = try self.defaultValue(param_res.type, val, .parameter, ctx);
@@ -945,6 +949,7 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
         .decls = decls,
         .defaults = defaults.toOwnedSlice(self.alloc) catch oom(),
         .is_method = is_method,
+        .is_parametric = is_parametric,
     };
 }
 
@@ -979,7 +984,8 @@ fn selfParam(
     });
 }
 
-/// Analyses function's body and returns if the function returns
+/// Analyses function's body. New scope should be openned by caller and will be closed by this
+/// function if no error was encountered. If so, it's to the caller to close the scope
 fn fnBody(
     self: *Self,
     fn_body: ?Ast.Block,
@@ -987,8 +993,38 @@ fn fnBody(
     body_instrs: *ArrayList(InstrIndex),
     name_span: Span,
     ctx: *Context,
-) Error!bool {
-    const body = fn_body orelse return false;
+) Error!void {
+    const body = fn_body orelse {
+        _ = self.scope.close();
+        return;
+    };
+
+    const nodes = body.nodes;
+    const body_res = self.fnBodyNodes(body, body_instrs, ctx);
+
+    // If you had an error, we don't report check this
+    if (!body_res.had_err and !body_res.returns and !fn_type.return_type.is(.void)) {
+        const span = if (nodes.len == 0) name_span else self.ast.getSpan(nodes[nodes.len - 1]);
+        return self.err(.{ .fn_expect_value = .{ .expect = self.typeName(fn_type.return_type) } }, span);
+    }
+
+    const popped_scope = self.scope.close();
+    self.addDeferredInstr(body_instrs, popped_scope.deferred);
+
+    // If the function didn't return with an explicit instruction, we add one
+    if (!body_res.returns) {
+        body_instrs.append(
+            self.alloc,
+            self.irb.addInstr(.{ .@"return" = .{ .value = null } }, 0),
+        ) catch oom();
+    }
+}
+
+const FnBodyNodesRes = struct {
+    had_err: bool,
+    returns: bool,
+};
+fn fnBodyNodes(self: *Self, body: Ast.Block, body_instrs: *ArrayList(InstrIndex), ctx: *Context) FnBodyNodesRes {
     const nodes = body.nodes;
 
     const err_count = self.errs.items.len;
@@ -1021,13 +1057,10 @@ fn fnBody(
         }
     }
 
-    // If you had an error, we don't even check this
-    if (err_count == self.errs.items.len and !returns and !fn_type.return_type.is(.void)) {
-        const span = if (nodes.len == 0) name_span else self.ast.getSpan(nodes[nodes.len - 1]);
-        return self.err(.{ .fn_expect_value = .{ .expect = self.typeName(fn_type.return_type) } }, span);
-    }
-
-    return returns;
+    return .{
+        .had_err = self.errs.items.len != err_count,
+        .returns = returns,
+    };
 }
 
 /// Kind has to be either `param` or `field`
@@ -1312,24 +1345,10 @@ fn traitDecl(self: *Self, node: *const Ast.TraitDecl, ctx: *Context) StmtResult 
             } },
             self.ast.getSpan(f.name),
         );
-
-        self.scope.open(self.alloc, null, .{ .barrier = true });
-        defer _ = self.scope.close();
-        const param_res = try self.fnParams(f.params, ctx);
-
-        const fn_type: Type.Function = .{
-            .loc = .{ .name = fn_name, .container = container_name },
-            .params = param_res.decls,
-            .return_type = try self.checkAndGetType(f.return_type, ctx),
-            .kind = if (param_res.is_method) .method else .normal,
-        };
-        const interned_type = self.ti.intern(.{ .function = fn_type });
-
-        // Semantic analyzis
-        _ = try self.fnDeclaration(f, ctx);
+        const res = try self.fnDeclaration(f, ctx);
 
         gop.value_ptr.* = .{
-            .ty = interned_type,
+            .ty = res.sym.type,
             .ast = if (f.body != null) f else null,
         };
     }
@@ -2207,7 +2226,7 @@ fn closure(self: *Self, expr: *const Ast.FnDecl, ctx: *Context) Result {
     const span = self.ast.getSpan(expr);
 
     self.scope.open(self.alloc, null, .{ .barrier = true });
-    defer _ = self.scope.close();
+    errdefer _ = self.scope.close();
 
     const captures = try self.loadFunctionCaptures(&expr.meta.captures);
     const param_res = try self.fnParams(expr.params, ctx);
@@ -2228,7 +2247,7 @@ fn closure(self: *Self, expr: *const Ast.FnDecl, ctx: *Context) Result {
 
     ctx.fn_type = interned;
     var body: ArrayList(InstrIndex) = .empty;
-    const returns = try self.fnBody(expr.body, &closure_type, &body, span, ctx);
+    try self.fnBody(expr.body, &closure_type, &body, span, ctx);
 
     // TODO: protect the cast
     return .{
@@ -2241,7 +2260,6 @@ fn closure(self: *Self, expr: *const Ast.FnDecl, ctx: *Context) Result {
                 .body = body.toOwnedSlice(self.alloc) catch oom(),
                 .defaults = param_res.defaults,
                 .captures = captures,
-                .returns = returns,
             } },
             offset,
         ),
@@ -4392,6 +4410,11 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
         .optional => |opt| {
             const child = try self.checkAndGetType(opt.child, ctx);
             return .{ .type = self.ti.intern(.{ .optional = child }) };
+        },
+        .parametric => |child| {
+            return .{ .type = self.ti.intern(
+                .{ .parametric = self.interner.intern(self.ast.toSource(child)) },
+            ) };
         },
         .pointer => |p| {
             const child = try self.checkAndGetType(p.child, ctx);

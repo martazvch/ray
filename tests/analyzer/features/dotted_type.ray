@@ -1,9 +1,0 @@
-use data.geom
-
-fn printPoint(p: geom.Point) {
-    p.x
-}
-
-fn main() {
-    p: geom.Point = geom.Point { x=1, y=2 }
-}

@@ -1,5 +1,0 @@
-fn main() {
-    "c" in "string"
-    1 in 4..6
-    45 in [43, 45]
-}

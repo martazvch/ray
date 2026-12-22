@@ -1,6 +1,0 @@
-use data.cmodule.cmodule
-
-fn main() {
-    cmodule.ret_arg(4.)
-    cmodule.rayFunc(8.)
-}

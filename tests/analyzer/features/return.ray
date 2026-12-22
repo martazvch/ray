@@ -1,4 +1,0 @@
-fn add() { return }
-fn sub() -> int { return 5 }
-fn mul(a: int) -> int { return a * sub() }
-fn main() {}

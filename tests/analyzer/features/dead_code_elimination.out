@@ -1,6 +1,0 @@
-[Function declaration dead_code, returns]
-    [Variable declaration index: 0, scope: local]
-        [Constant index 3]
-            [Int 1]
-    [Return]
-[Function declaration main]

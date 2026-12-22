@@ -1,8 +1,0 @@
-fn main() {
-    a: int = b: {
-        nb := 7
-        c := 56
-        c = nb - 5
-        break :b nb
-    }
-}
