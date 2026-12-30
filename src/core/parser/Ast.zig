@@ -68,6 +68,7 @@ pub const FnDecl = struct {
     has_callable: bool,
     is_closure: bool,
     extern_lib: ?TokenIndex,
+    is_parapoly: bool,
 
     /// Meta data gathered by the Ast walker
     meta: Meta = .empty,

@@ -14,6 +14,7 @@ const Expr = Ast.Expr;
 const Importer = @import("Importer.zig");
 const IrBuilder = @import("IrBuilder.zig");
 const LexScope = @import("LexicalScope.zig");
+const ParapolySym = LexScope.ParapolySym;
 const ir = @import("ir.zig");
 const InstrIndex = ir.Index;
 const Instr = ir.Instruction;
@@ -91,6 +92,7 @@ const TypeInfos = struct {
     comp_time: bool = false,
     /// External module index where the symbol comes from
     ext_mod: ?ModIndex = null,
+    parapoly: ?*ParapolySym = null,
 };
 pub const InstrInfos = struct {
     type: *const Type,
@@ -633,8 +635,10 @@ fn externBlock(self: *Self, node: Ast.ExternBlock, ctx: *Context) Error!InstrInd
     );
 }
 
-const FnDeclRes = struct { instr: usize, sym: LexScope.Symbol };
-
+const FnDeclRes = struct {
+    instr: usize,
+    sym: LexScope.Symbol,
+};
 fn fnDeclaration(self: *Self, node: *const Ast.FnDecl, ctx: *Context) Error!FnDeclRes {
     const name_text = name: {
         // Operator overloading for unary '-'
@@ -656,6 +660,10 @@ fn fnDeclaration(self: *Self, node: *const Ast.FnDecl, ctx: *Context) Error!FnDe
         if (is_extern) .ffi else .normal,
     );
 
+    if (node.is_parapoly) {
+        return try self.endRayParapolyFnDecl(node, name, interned, ctx);
+    }
+
     // Forward declaration in outer scope for recursion
     const sym_index = try self.declareSymbol(name, interned, is_extern, self.ast.getSpan(node.name));
     self.scope.open(self.alloc, null, .{ .barrier = true });
@@ -664,10 +672,9 @@ fn fnDeclaration(self: *Self, node: *const Ast.FnDecl, ctx: *Context) Error!FnDe
     defer _ = self.containers.pop();
 
     if (node.extern_lib) |lib| {
-        defer _ = self.scope.close();
-        return self.endCFnDecl(node, name, lib, interned, sym_index, ctx);
+        return try self.endCFnDecl(node, name, lib, interned, sym_index, ctx);
     } else {
-        return self.endRayFnDecl(node, name, interned, sym_index, ctx);
+        return try self.endRayFnDecl(node, name, interned, sym_index, ctx);
     }
 }
 
@@ -690,7 +697,7 @@ fn endRayFnDecl(
 
         const fn_type = &ty.function;
         fn_type.params = params.decls;
-        fn_type.return_type = try self.checkAndGetType(node.return_type, ctx);
+        fn_type.return_type = try self.checkAndGetType(node.return_type, null, ctx);
         if (params.is_method) {
             fn_type.kind = .method;
         }
@@ -726,6 +733,53 @@ fn endRayFnDecl(
             span.start,
         ),
         .sym = self.scope.getSymbol(name).?,
+    };
+}
+
+fn endRayParapolyFnDecl(
+    self: *Self,
+    node: *const Ast.FnDecl,
+    name: InternerIdx,
+    ty: *Type,
+    ctx: *Context,
+) Error!FnDeclRes {
+    if (node.return_type) |ret| {
+        if (ret.* == .parametric) {
+            @panic("Can't have a parametric type as return type");
+        }
+    }
+
+    // TODO: return parametric types to check return type
+    const params = try self.fnParams(node.params, ctx);
+
+    const fn_type = &ty.function;
+    fn_type.params = params.decls;
+    fn_type.return_type = try self.checkAndGetType(node.return_type, &params.parametrics, ctx);
+    if (params.is_method) {
+        fn_type.kind = .method;
+    }
+
+    // TODO: possible without body?
+    self.scope.declareParapolySymbol(
+        self.alloc,
+        node.body.?,
+        node.name,
+        name,
+        ty,
+        self.mod_index,
+        params.defaults,
+    );
+
+    // We don't emit instruction, just register the symbol and then we'll
+    // emit on each call to a specialized form
+    return .{
+        .instr = self.irb.addInstr(.noop, 0),
+        .sym = .{
+            .name = name,
+            .type = ty,
+            .index = 0,
+            .module = .toIndex(0),
+        },
     };
 }
 
@@ -765,9 +819,10 @@ fn endCFnDecl(
     const lib_name_text_quotes = self.ast.toSource(lib_name);
     const lib_name_text = lib_name_text_quotes[1 .. lib_name_text_quotes.len - 1];
 
+    defer _ = self.scope.close();
     const params = try self.fnParams(node.params, ctx);
 
-    const return_ty = try self.checkAndGetType(node.return_type, ctx);
+    const return_ty = try self.checkAndGetType(node.return_type, null, ctx);
     const fn_type = &ty.function;
     fn_type.params = params.decls;
     fn_type.return_type = return_ty;
@@ -883,10 +938,12 @@ fn loadFunctionCaptures(self: *Self, captures_meta: *const Ast.FnDecl.Meta.Captu
 }
 
 const Params = struct {
-    decls: AutoArrayHashMapUnmanaged(InternerIdx, Type.Function.Parameter),
+    decls: Type.Function.ParamsMap,
     defaults: []const InstrIndex,
     is_method: bool,
-    is_parametric: bool,
+    parametrics: Parametrics,
+
+    const Parametrics = AutoHashMapUnmanaged(InternerIdx, *const Type);
 };
 
 fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
@@ -894,8 +951,8 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
     decls.ensureTotalCapacity(self.alloc, params.len) catch oom();
 
     var is_method = false;
-    var is_parametric = false;
     var defaults: ArrayList(InstrIndex) = .empty;
+    var parametrics: Params.Parametrics = .empty;
 
     for (params, 0..) |p, i| {
         const span = self.ast.getSpan(p.name);
@@ -909,8 +966,16 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
         }
 
         var const_index: ?ConstIdx = null;
-        var param_res = try self.checkAndGetTypeInfo(p.typ, ctx);
-        is_parametric = is_parametric or param_res.type.is(.parametric);
+        var param_res = try self.checkAndGetTypeInfo(p.typ, &parametrics, ctx);
+
+        if (p.typ) |ty| if (ty.* == .parametric) {
+            const gop = parametrics.getOrPut(self.alloc, param_res.type.parametric) catch oom();
+            if (gop.found_existing) {
+                // TODO: Error
+                @panic("already declared parametric type");
+            }
+            gop.value_ptr.* = param_res.type;
+        };
 
         if (p.value) |val| {
             if (ctx.in_trait) {
@@ -949,7 +1014,7 @@ fn fnParams(self: *Self, params: []Ast.VarDecl, ctx: *Context) Error!Params {
         .decls = decls,
         .defaults = defaults.toOwnedSlice(self.alloc) catch oom(),
         .is_method = is_method,
-        .is_parametric = is_parametric,
+        .parametrics = parametrics,
     };
 }
 
@@ -1106,7 +1171,7 @@ fn expectAssignableValue(self: *Self, expr: *const Ast.Expr, ctx: *Context) Resu
 fn varDecl(self: *Self, node: *const Ast.VarDecl, ctx: *Context) StmtResult {
     const span = self.ast.getSpan(node.name);
     const name = self.internToken(node.name);
-    var checked_type = try self.checkAndGetType(node.typ, ctx);
+    var checked_type = try self.checkAndGetType(node.typ, null, ctx);
 
     ctx.decl_type = if (!checked_type.is(.void)) checked_type else null;
     defer ctx.decl_type = null;
@@ -1236,7 +1301,7 @@ fn structureFields(self: *Self, fields: []const Ast.VarDecl, ty: *Type.Structure
 
         field_names.appendAssumeCapacity(self.alloc.dupe(u8, field_text) catch oom());
         var struct_field: Type.Structure.Field = .{
-            .type = try self.checkAndGetType(f.typ, ctx),
+            .type = try self.checkAndGetType(f.typ, null, ctx),
             .default = null,
         };
 
@@ -1426,7 +1491,7 @@ fn unionTags(self: *Self, tags: []const Ast.UnionDecl.Tag, ty: *Type.Union, ctx:
 
 fn unionTag(self: *Self, tag: Ast.UnionDecl.Tag, ctx: *const Context) Error!struct { name: InternerIdx, ty: *const Type } {
     const name = self.internToken(tag.name);
-    const ty = if (tag.payload) |ty| try self.checkAndGetType(ty, ctx) else self.ti.cache.void;
+    const ty = if (tag.payload) |ty| try self.checkAndGetType(ty, null, ctx) else self.ti.cache.void;
     return .{ .name = name, .ty = ty };
 }
 
@@ -2235,7 +2300,7 @@ fn closure(self: *Self, expr: *const Ast.FnDecl, ctx: *Context) Result {
     const closure_type: Type.Function = .{
         .loc = null,
         .params = param_res.decls,
-        .return_type = try self.checkAndGetType(expr.return_type, ctx),
+        .return_type = try self.checkAndGetType(expr.return_type, null, ctx),
         .kind = .normal,
     };
     const interned = self.ti.intern(.{ .function = closure_type });
@@ -2854,7 +2919,10 @@ fn call(self: *Self, expr: *const Ast.FnCall, ctx: *Context) Result {
     const args_res = try self.fnArgsList(expr.args, &fn_type, callee.ti.ext_mod, span, ctx);
 
     if (fn_type.kind == .intrinsic) {
-        return self.intrinsicCall(&fn_type, args_res.first, span);
+        return try self.intrinsicCall(&fn_type, args_res.types[0], span);
+    }
+    if (callee.ti.parapoly) |p| {
+        return try self.parapolyCall(args_res, p, callee.ti.ext_mod, span, ctx);
     }
 
     return .{
@@ -2872,6 +2940,173 @@ fn call(self: *Self, expr: *const Ast.FnCall, ctx: *Context) Result {
     };
 }
 
+fn parapolyCall(
+    self: *Self,
+    args: ArgRes,
+    parapoly: *ParapolySym,
+    ext_mod: ?ModIndex,
+    span: Span,
+    ctx: *Context,
+) Result {
+    const spec_res = try self.specialize(parapoly, args.types, ctx);
+    const fn_type = &spec_res.type.function;
+    const load_instr = self.irb.addInstr(
+        .{ .load_symbol = .{ .symbol = @intCast(spec_res.index), .module = spec_res.module } },
+        span.start,
+    );
+
+    return .{
+        .type = fn_type.return_type,
+        .ti = .{ .ext_mod = ext_mod },
+        .instr = self.irb.addInstr(
+            .{ .call = .{
+                .callee = load_instr,
+                .args = args.instrs,
+                .module = self.getExtModOrCurrent(ext_mod),
+                .kind = fn_type.kind,
+            } },
+            span.start,
+        ),
+    };
+}
+
+fn specialize(
+    self: *Self,
+    parapoly: *ParapolySym,
+    arg_types: []const *const Type,
+    ctx: *Context,
+) Error!LexScope.ParapolySym.Declared {
+    const spec_res = try self.specializeType(parapoly, arg_types);
+    const spec_type = spec_res.type;
+
+    const gop = parapoly.cached.getOrPut(self.alloc, spec_res.hash) catch oom();
+    if (gop.found_existing) {
+        const spec = gop.value_ptr.*;
+
+        return .{
+            .index = spec.index,
+            .module = spec.module,
+            .type = spec.type,
+        };
+    }
+
+    const prev_fn_type = ctx.setAndGetPrevious(.fn_type, spec_type);
+    defer ctx.fn_type = prev_fn_type;
+
+    const fn_type = &spec_type.function;
+    const name = fn_type.loc.?.name;
+
+    const sym_index = try self.declareSymbol(
+        name,
+        spec_type,
+        false,
+        self.ast.getSpan(parapoly.name),
+    );
+
+    self.scope.open(self.alloc, null, .{ .barrier = true });
+    errdefer _ = self.scope.close();
+
+    self.containers.append(self.alloc, self.ast.toSource(parapoly.name));
+    defer _ = self.containers.pop();
+
+    // Params
+    for (fn_type.params.keys(), fn_type.params.values()) |k, v| {
+        _ = self.scope.declareVar(self.alloc, k, v.type, self.mod_index, .{}) catch unreachable;
+    }
+
+    var body: ArrayList(InstrIndex) = .empty;
+    const span = self.ast.getSpan(parapoly.ast);
+    try self.fnBody(parapoly.ast, fn_type, &body, span, ctx);
+
+    const decl_instr = self.irb.addInstr(
+        .{ .fn_decl = .{
+            .sym_index = sym_index,
+            .type_id = self.ti.typeId(spec_type),
+            .name = name,
+            .body = body.toOwnedSlice(self.alloc) catch oom(),
+            .defaults = parapoly.defaults,
+            .captures = &.{},
+        } },
+        span.start,
+    );
+    self.irb.addRootInstr(decl_instr);
+
+    const new_sym: LexScope.ParapolySym.Declared = .{
+        .index = sym_index,
+        .module = self.mod_index,
+        .type = spec_type,
+    };
+    gop.value_ptr.* = new_sym;
+
+    return new_sym;
+}
+
+const SpecTypeRes = struct {
+    type: *const Type,
+    hash: usize,
+};
+fn specializeType(self: *Self, parapoly: *ParapolySym, arg_types: []const *const Type) Error!SpecTypeRes {
+    const fn_type = parapoly.decl.as(.function) orelse @panic("expect a function");
+    const spec_loc = self.specializeLoc(parapoly, fn_type.loc.?);
+    const spec_type = self.ti.newFunction(spec_loc, fn_type.kind);
+    var spec_fn = &spec_type.function;
+    spec_fn.params.ensureTotalCapacity(self.alloc, fn_type.params.count()) catch oom();
+
+    // Specialized parametric type. Maps the parametric to the specialized one
+    var specialized: AutoArrayHashMapUnmanaged(*const Type, *const Type) = .empty;
+    defer specialized.deinit(self.alloc);
+
+    for (arg_types, fn_type.params.keys(), fn_type.params.values()) |arg, param_name, param| {
+        var new_param = param;
+
+        if (param.type.is(.parametric)) {
+            const gop = specialized.getOrPut(self.alloc, param.type) catch oom();
+            if (gop.found_existing) {
+                new_param.type = gop.value_ptr.*;
+            } else {
+                gop.value_ptr.* = arg;
+                new_param.type = arg;
+            }
+        }
+
+        spec_fn.params.putAssumeCapacity(param_name, new_param);
+    }
+
+    const ret = fn_type.return_type;
+    spec_fn.return_type = if (ret.* == .parametric) specialized.get(ret).? else ret;
+
+    return .{
+        .type = spec_type,
+        .hash = self.specializeHash(specialized.values()),
+    };
+}
+
+fn specializeHash(self: *Self, types: []const *const Type) usize {
+    var hasher = std.hash.Wyhash.init(0);
+    for (types) |ty| {
+        ty.hash(self.alloc, &hasher);
+    }
+
+    return hasher.final();
+}
+
+fn specializeLoc(self: *Self, parapoly: *const ParapolySym, base_loc: Type.Loc) Type.Loc {
+    const id = parapoly.cached.count();
+    const base_name = self.interner.getKey(base_loc.name).?;
+    // We don't free the new name because interner needs a stable reference to it
+    // when deallocating the arena, it'll free the buffer
+    const new_name = std.fmt.allocPrint(self.alloc, "{s}@{}", .{ base_name, id }) catch oom();
+
+    return .{
+        .name = self.interner.intern(new_name),
+        .container = base_loc.container,
+    };
+}
+
+const ArgRes = struct {
+    instrs: []const Instr.Arg,
+    types: []const *const Type,
+};
 /// Returns all the arguments instructions and the first argument type (used by intrinsic calls)
 fn fnArgsList(
     self: *Self,
@@ -2880,10 +3115,14 @@ fn fnArgsList(
     ext_mod: ?ModIndex,
     err_span: Span,
     ctx: *Context,
-) Error!struct { instrs: []const Instr.Arg, first: *const Type } {
+) Error!ArgRes {
     var proto = ty.proto(self.alloc);
     const param_count = proto.count();
     const params = ty.getParams();
+
+    // Specialized parametric type. Maps the parametric to the specialized one
+    var specialized: AutoHashMapUnmanaged(*const Type, *const Type) = .empty;
+    defer specialized.deinit(self.alloc);
 
     if (args.len > param_count) return self.err(
         .{ .too_many_fn_args = .{ .expect = param_count, .found = args.len } },
@@ -2891,6 +3130,7 @@ fn fnArgsList(
     );
 
     var instrs = self.alloc.alloc(Instr.Arg, params.len) catch oom();
+    var types = self.alloc.alloc(*const Type, params.len) catch oom();
 
     for (params, 0..) |param, i| {
         if (param.default) |def| {
@@ -2901,7 +3141,6 @@ fn fnArgsList(
         }
     }
 
-    var first: *const Type = undefined;
     const prev_decl = ctx.setAndGetPrevious(.decl_type, null);
     defer ctx.decl_type = prev_decl;
 
@@ -2912,17 +3151,24 @@ fn fnArgsList(
         self.maybeDeclExtSymAndSetDeclType(param_res.info.type, ext_mod, ctx);
 
         var value = try self.analyzeExpr(arg.value, .value, ctx);
-        _ = try self.performTypeCoercion(param_res.info.type, &value, false, span);
+
+        if (param_res.info.type.is(.parametric)) {
+            const gop = specialized.getOrPut(self.alloc, param_res.info.type) catch oom();
+            if (gop.found_existing) {
+                _ = try self.performTypeCoercion(gop.value_ptr.*, &value, false, span);
+            } else {
+                gop.value_ptr.* = value.type;
+            }
+        } else {
+            _ = try self.performTypeCoercion(param_res.info.type, &value, false, span);
+        }
 
         if (param_res.info.captured) {
             value.instr = self.irb.wrapPreviousInstr(.box);
         }
 
         instrs[param_res.index] = .{ .instr = value.instr };
-
-        if (i == 0) {
-            first = value.type;
-        }
+        types[i] = value.type;
     }
 
     // Check if any missing non-default parameter
@@ -2940,7 +3186,7 @@ fn fnArgsList(
     return if (err_count < self.errs.items.len)
         error.Err
     else
-        .{ .instrs = instrs, .first = first };
+        .{ .instrs = instrs, .types = types };
 }
 
 const ParamRes = struct {
@@ -2996,10 +3242,15 @@ fn intrinsicCall(self: *Self, ty: *const Type.Function, first_param: *const Type
 
 const IdentRes = struct {
     type: *const Type,
-    kind: enum { variable, symbol },
     comp_time: bool = true,
     instr: InstrIndex,
     module: ?ModIndex = null,
+    kind: union(enum) {
+        variable,
+        symbol,
+        // TODO: no need to give an index? Is pointer stable?
+        parapoly: *ParapolySym,
+    },
 };
 
 /// Tries to find a match from variables and symbols and returns its type while emitting an instruction
@@ -3069,6 +3320,11 @@ fn resolveSymbol(self: *Self, name_text: []const u8, span: Span, ctx: *const Con
         return .{ .type = res.sym.type, .kind = .symbol, .instr = res.instr, .module = res.sym.module };
     }
 
+    // Parapoly
+    if (self.scope.getSymbolParapoly(sym_name)) |sym| {
+        return .{ .type = sym.decl, .kind = .{ .parapoly = sym }, .instr = 0, .module = sym.module };
+    }
+
     if (self.scope.getModule(name)) |mod| {
         return .{ .type = mod, .kind = .symbol, .instr = 0 };
     }
@@ -3129,7 +3385,11 @@ fn variableIdentifier(self: *Self, name: InternerIdx, span: Span) ?VariableInstr
 }
 
 /// Tries to find a symbol in scopes and returns it while emitting an instruction
-fn symbolIdentifier(self: *Self, name: InternerIdx, span: Span) ?struct { sym: LexScope.Symbol, instr: InstrIndex } {
+const SymIdentRes = struct {
+    sym: LexScope.Symbol,
+    instr: InstrIndex,
+};
+fn symbolIdentifier(self: *Self, name: InternerIdx, span: Span) ?SymIdentRes {
     const sym = self.scope.getSymbol(name) orelse return null;
 
     // TODO: protect cast
@@ -3400,9 +3660,13 @@ pub fn identifier(self: *Self, expr: Ast.Identifier, ctx: *Context) Result {
         .type = res.type,
         .ti = .{
             .heap = res.type.isHeap(),
-            .is_sym = res.kind == .symbol,
+            .is_sym = res.kind != .variable,
             .comp_time = false,
             .ext_mod = res.module,
+            .parapoly = switch (res.kind) {
+                .parapoly => |p| p,
+                else => null,
+            },
         },
         .instr = res.instr,
     };
@@ -4304,12 +4568,17 @@ const TypeRes = struct {
     type: *const Type,
     mod: ?ModIndex = null,
 };
-pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Context) Error!TypeRes {
+pub fn checkAndGetTypeInfo(
+    self: *Self,
+    ty: ?*const Ast.Type,
+    parametrics: ?*const Params.Parametrics,
+    ctx: *const Context,
+) Error!TypeRes {
     const t = ty orelse return .{ .type = self.ti.getCached(.void) };
 
     return switch (t.*) {
         .array => |arr_type| {
-            const child = try self.checkAndGetType(arr_type.child, ctx);
+            const child = try self.checkAndGetType(arr_type.child, parametrics, ctx);
 
             if (child.is(.void)) {
                 return self.err(.void_array, self.ast.getSpan(arr_type.child));
@@ -4323,7 +4592,7 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
             };
         },
         .error_union => |err_union| {
-            const ok = try self.checkAndGetType(err_union.ok, ctx);
+            const ok = try self.checkAndGetType(err_union.ok, parametrics, ctx);
 
             if (ok.isErr()) return self.err(
                 .{ .err_union_err_lhs = .{ .found = self.typeName(ok) } },
@@ -4333,7 +4602,7 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
             const err_type = err: {
                 var errs = ArrayList(*const Type).initCapacity(self.alloc, err_union.errs.len) catch oom();
                 for (err_union.errs) |e| {
-                    const err_ty = try self.checkAndGetType(&.{ .scalar = e }, ctx);
+                    const err_ty = try self.checkAndGetType(&.{ .scalar = e }, parametrics, ctx);
 
                     if (!err_ty.isErr()) return self.err(
                         .{ .err_union_non_err_rhs = .{ .found = self.typeName(err_ty) } },
@@ -4389,7 +4658,7 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
         .function => |func| {
             var params: AutoArrayHashMapUnmanaged(InternerIdx, Type.Function.Parameter) = .{};
             for (func.params, 0..) |p, i| {
-                const res = try self.checkAndGetTypeInfo(p, ctx);
+                const res = try self.checkAndGetTypeInfo(p, parametrics, ctx);
                 var buf: [100]u8 = undefined;
                 const name = std.fmt.bufPrint(&buf, "@anonParam{}", .{i}) catch oom();
 
@@ -4403,12 +4672,12 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
             return .{ .type = self.ti.intern(.{ .function = .{
                 .loc = null,
                 .params = params,
-                .return_type = try self.checkAndGetType(func.return_type, ctx),
+                .return_type = try self.checkAndGetType(func.return_type, parametrics, ctx),
                 .kind = .normal,
             } }) };
         },
         .optional => |opt| {
-            const child = try self.checkAndGetType(opt.child, ctx);
+            const child = try self.checkAndGetType(opt.child, parametrics, ctx);
             return .{ .type = self.ti.intern(.{ .optional = child }) };
         },
         .parametric => |child| {
@@ -4417,7 +4686,7 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
             ) };
         },
         .pointer => |p| {
-            const child = try self.checkAndGetType(p.child, ctx);
+            const child = try self.checkAndGetType(p.child, parametrics, ctx);
             return .{ .type = self.ti.intern(.{ .pointer = .{ .child = child, .is_const = p.is_const } }) };
         },
         .scalar => {
@@ -4431,19 +4700,24 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
                 }
             }
 
-            const type_res = self.scope.getTypeAndModule(interned) orelse return self.err(
+            if (self.scope.getTypeAndModule(interned)) |res| {
+                return .{ .type = res.type, .mod = res.module };
+            }
+            if (parametrics) |pm| if (pm.get(interned)) |res| {
+                return .{ .type = res };
+            };
+
+            return self.err(
                 .{ .undeclared_type = .{ .found = self.ast.toSource(t) } },
                 self.ast.getSpan(t),
             );
-
-            return .{ .type = type_res.type, .mod = type_res.module };
         },
         .@"union" => |u| {
             var types = ArrayList(*const Type).initCapacity(self.alloc, u.len) catch oom();
 
             types.ensureTotalCapacity(self.alloc, u.len) catch oom();
             for (u) |child| {
-                const child_type = try self.checkAndGetType(child, ctx);
+                const child_type = try self.checkAndGetType(child, parametrics, ctx);
 
                 // Flattens unions
                 switch (child_type.*) {
@@ -4469,8 +4743,13 @@ pub fn checkAndGetTypeInfo(self: *Self, ty: ?*const Ast.Type, ctx: *const Contex
     };
 }
 
-pub fn checkAndGetType(self: *Self, ty: ?*const Ast.Type, ctx: *const Context) Error!*const Type {
-    return (try self.checkAndGetTypeInfo(ty, ctx)).type;
+pub fn checkAndGetType(
+    self: *Self,
+    ty: ?*const Ast.Type,
+    parametrics: ?*const Params.Parametrics,
+    ctx: *const Context,
+) Error!*const Type {
+    return (try self.checkAndGetTypeInfo(ty, parametrics, ctx)).type;
 }
 
 /// Given a slice a types, creates an union or return a scalar type if slice length is one

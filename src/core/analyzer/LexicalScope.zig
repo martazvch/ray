@@ -8,6 +8,7 @@ const Type = @import("types.zig").Type;
 const Language = @import("types.zig").Language;
 const InstrIndex = @import("ir.zig").Index;
 const Span = @import("../parser/Lexer.zig").Span;
+const Ast = @import("../parser/Ast.zig");
 const State = @import("../pipeline/State.zig");
 const ModIndex = @import("../pipeline/ModuleManager.zig").Index;
 
@@ -53,6 +54,33 @@ pub const Error = error{ TooManyLocals, AlreadyDeclared };
 pub const VariableMap = AutoArrayHashMapUnmanaged(InternerIdx, Variable);
 pub const SymbolMap = AutoHashMapUnmanaged(InternerIdx, Symbol);
 pub const SymbolTypeMap = AutoHashMapUnmanaged(*const Type, Symbol);
+
+pub const ParapolyMap = AutoHashMapUnmanaged(InternerIdx, ParapolySym);
+pub const ParapolySym = struct {
+    /// Symbol's token name in source code
+    name: Ast.TokenIndex,
+    /// Function's body AST nodes
+    ast: Ast.Block,
+    /// Declared symbol (with parametric types)
+    decl: *const Type,
+    /// Module
+    module: ModIndex,
+    /// Default values
+    defaults: []const InternerIdx,
+    /// Cached specialized
+    cached: Cached = .empty,
+
+    pub const Declared = struct {
+        /// Symbol index
+        index: usize,
+        /// Module index
+        module: ModIndex,
+        /// Type
+        type: *const Type,
+    };
+    /// Key is the sum of all the specialized types' hash
+    pub const Cached = AutoHashMapUnmanaged(usize, Declared);
+};
 
 scopes: ArrayList(Scope),
 current: *Scope,
@@ -107,6 +135,7 @@ pub const Scope = struct {
     modules: AutoHashMapUnmanaged(InternerIdx, *const Type) = .empty,
     breaks: ArrayList(Break) = .empty,
     deferred: ArrayList(InstrIndex) = .empty,
+    parapoly: ParapolyMap = .empty,
     /// Offset to apply to any index in this scope. Correspond to the numbers of locals
     /// in parent scopes (represents stack at runtime)
     offset: usize,
@@ -419,6 +448,40 @@ pub fn getSymbolFromType(self: *const Self, ty: *const Type) ?Symbol {
 pub fn declareExternSymbol(self: *Self, allocator: Allocator, name: InternerIdx, symbol: Symbol) void {
     self.current.symbols.put(allocator, name, symbol) catch oom();
     self.current.symbols_type.put(allocator, symbol.type, symbol) catch oom();
+}
+
+pub fn declareParapolySymbol(
+    self: *Self,
+    alloc: Allocator,
+    ast: Ast.Block,
+    name_token: Ast.TokenIndex,
+    name: InternerIdx,
+    ty: *const Type,
+    module: ModIndex,
+    defaults: []const InternerIdx,
+) void {
+    self.current.parapoly.put(
+        alloc,
+        name,
+        .{
+            .name = name_token,
+            .ast = ast,
+            .decl = ty,
+            .module = module,
+            .defaults = defaults,
+        },
+    ) catch oom();
+}
+
+pub fn getSymbolParapoly(self: *Self, name: InternerIdx) ?*ParapolySym {
+    var it = self.iterator();
+    while (it.next()) |scope| {
+        if (scope.parapoly.getPtr(name)) |sym| {
+            return sym;
+        }
+    }
+
+    return null;
 }
 
 pub fn declareModule(self: *Self, allocator: Allocator, name: InternerIdx, ty: *const Type) void {

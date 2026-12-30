@@ -133,6 +133,7 @@ pub const Type = union(enum) {
     };
 
     pub const Function = struct {
+        // TODO: Loc should not be optional
         loc: ?Loc,
         params: ParamsMap,
         return_type: *const Type,

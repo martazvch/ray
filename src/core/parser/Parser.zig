@@ -429,7 +429,7 @@ fn fnDecl(self: *Self) Error!Node {
 
     try self.expect(.left_paren, .expect_paren_after_fn_name);
     self.skipNewLines();
-    const params = try self.fnParams(false);
+    const params_res = try self.fnParams(false);
     try self.expect(.right_paren, .expect_paren_after_fn_params);
 
     const return_type = try self.fnReturnType();
@@ -452,14 +452,20 @@ fn fnDecl(self: *Self) Error!Node {
         break :body .{ block_expr.block, has_callable };
     };
 
+    // TODO: Error
+    if (is_extern and params_res.is_parapoly) {
+        @panic("Can't have a parapoly extern function");
+    }
+
     return .{ .fn_decl = .{
         .name = name,
-        .params = params,
+        .params = params_res.decls,
         .body = body,
         .return_type = return_type,
         .has_callable = has_callable,
         .is_closure = false,
         .extern_lib = self.ctx.extern_label,
+        .is_parapoly = params_res.is_parapoly,
     } };
 }
 
@@ -476,11 +482,16 @@ fn expectFnName(self: *Self) Error!TokenIndex {
     return self.errAtCurrent(.expect_fn_name);
 }
 
-fn fnParams(self: *Self, is_closure: bool) Error![]Ast.VarDecl {
+const ParamsRes = struct {
+    decls: []Ast.VarDecl,
+    is_parapoly: bool,
+};
+fn fnParams(self: *Self, is_closure: bool) Error!ParamsRes {
     const closing_token: Token.Tag = if (is_closure) .pipe else .right_paren;
     var params: ArrayList(Ast.VarDecl) = .empty;
     var param_names: ArrayList(TokenIndex) = .empty;
     var named_started = false;
+    var is_parapoly = false;
 
     while (!self.check(closing_token)) {
         defer param_names.clearRetainingCapacity();
@@ -554,6 +565,9 @@ fn fnParams(self: *Self, is_closure: bool) Error![]Ast.VarDecl {
         }
 
         const typ = if (self.match(.colon) and !self.check(.equal)) try self.parseType() else null;
+        if (typ) |t| {
+            is_parapoly = is_parapoly or t.* == .parametric;
+        }
 
         const value = if (self.match(.equal)) b: {
             named_started = true;
@@ -582,7 +596,10 @@ fn fnParams(self: *Self, is_closure: bool) Error![]Ast.VarDecl {
         self.skipNewLines();
     }
 
-    return params.toOwnedSlice(self.allocator) catch oom();
+    return .{
+        .decls = params.toOwnedSlice(self.allocator) catch oom(),
+        .is_parapoly = is_parapoly,
+    };
 }
 
 fn selfPointer(self: *Self, ty: *Ast.Type, is_const: bool) Error!void {
@@ -1512,7 +1529,7 @@ fn closingLabel(self: *Self) Error!?TokenIndex {
 fn closure(self: *Self) Error!*Expr {
     const opening = self.token_idx - 1;
     const expr = self.allocator.create(Expr) catch oom();
-    const args = try self.fnParams(true);
+    const args_res = try self.fnParams(true);
     try self.expect(.pipe, .expect_closing_pipe);
 
     const return_type = try self.fnReturnType();
@@ -1523,12 +1540,13 @@ fn closure(self: *Self) Error!*Expr {
 
     expr.* = .{ .closure = .{
         .name = opening,
-        .params = args,
+        .params = args_res.decls,
         .body = body.block,
         .return_type = return_type,
         .has_callable = false,
         .is_closure = true,
         .extern_lib = null,
+        .is_parapoly = args_res.is_parapoly,
     } };
 
     return expr;

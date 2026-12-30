@@ -456,7 +456,7 @@ pub const Union = struct {
     const ArmTypeRes = Analyzer.Error!struct { *const Type, InstrInfos };
 
     pub fn arm(self: *Self, ana: *Analyzer, type_arm: Ast.Match.TypeArm, expect: ExprResKind, ctx: *Context) ArmTypeRes {
-        const arm_type = try ana.checkAndGetType(type_arm.type, ctx);
+        const arm_type = try ana.checkAndGetType(type_arm.type, null, ctx);
 
         const gop = self.proto.getOrPut(ana.alloc, arm_type) catch oom();
         if (!gop.found_existing) return ana.err(
