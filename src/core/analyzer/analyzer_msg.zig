@@ -3,6 +3,7 @@ const Writer = std.Io.Writer;
 const oom = @import("misc").oom;
 
 pub const AnalyzerMsg = union(enum) {
+    above_int_max: struct { type: []const u8, max: usize },
     already_declared: struct { name: []const u8 },
     already_declared_param: struct { name: []const u8 },
     already_declared_field: struct { name: []const u8 },
@@ -148,6 +149,7 @@ pub const AnalyzerMsg = union(enum) {
 
     pub fn getMsg(self: Self, writer: *Writer) !void {
         try switch (self) {
+            .above_int_max => |e| writer.print("literal value exceeds {s}'s max value of '{}'", .{ e.type, e.max }),
             .already_declared => |e| writer.print("identifier '{s}' is already declared in this scope", .{e.name}),
             .already_declared_field => |e| writer.print("a field named '{s}' already exist in structure declaration", .{e.name}),
             .already_declared_param => |e| writer.print("identifier '{s}' is already used in parameters list", .{e.name}),
@@ -287,6 +289,7 @@ pub const AnalyzerMsg = union(enum) {
 
     pub fn getHelp(self: Self, writer: *Writer) !void {
         try switch (self) {
+            .above_int_max => writer.writeAll("if you have to use this value, change type to a bigger one"),
             .already_declared,
             .already_declared_param,
             .already_declared_field,
@@ -495,5 +498,12 @@ pub const AnalyzerMsg = union(enum) {
             .void_param => writer.writeAll("use a any other type than 'void' or remove parameter"),
             .void_value => writer.writeAll("consider returning a value from expression"),
         };
+    }
+
+    pub fn aboveIntMax(T: type) Self {
+        return .{ .above_int_max = .{
+            .type = if (T == c_uint) "uint" else @typeName(T),
+            .max = std.math.maxInt(T),
+        } };
     }
 };

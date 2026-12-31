@@ -3631,15 +3631,11 @@ pub fn intLit(self: *Self, expr: Ast.Int, negate: bool, ctx: *const Context) Res
     if (ctx.decl_type) |decl| {
         switch (decl.*) {
             .u8 => {
-                if (value > std.math.maxInt(u8)) {
-                    @panic("");
-                }
+                try self.checkIntMaxValue(u8, value, span);
                 ty = self.ti.getCached(.u8);
             },
             .uint => {
-                if (value > std.math.maxInt(c_uint)) {
-                    @panic("");
-                }
+                try self.checkIntMaxValue(c_uint, value, span);
                 ty = self.ti.getCached(.uint);
             },
             else => {},
@@ -3651,6 +3647,12 @@ pub fn intLit(self: *Self, expr: Ast.Int, negate: bool, ctx: *const Context) Res
         .ti = .{ .comp_time = true },
         .instr = self.addConstantInstr(.{ .int = value }, span.start),
     };
+}
+
+fn checkIntMaxValue(self: *Self, T: type, value: i64, span: Span) Error!void {
+    if (value > std.math.maxInt(T)) {
+        return self.err(.aboveIntMax(T), span);
+    }
 }
 
 pub fn identifier(self: *Self, expr: Ast.Identifier, ctx: *Context) Result {

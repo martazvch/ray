@@ -1,0 +1,2 @@
+above_int_max, u8, 255
+above_int_max, uint, 4294967295
