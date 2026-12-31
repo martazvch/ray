@@ -435,6 +435,10 @@ fn fnDecl(self: *Self) Error!Node {
     const return_type = try self.fnReturnType();
     self.skipNewLines();
 
+    if (return_type) |ret| if (ret.* == .parametric) {
+        return self.errAtPrev(.parapoly_parametric_return);
+    };
+
     const body: ?Ast.Block, const has_callable = body: {
         if (!self.match(.left_brace)) {
             if (self.ctx.in_trait or is_extern) {
@@ -452,9 +456,8 @@ fn fnDecl(self: *Self) Error!Node {
         break :body .{ block_expr.block, has_callable };
     };
 
-    // TODO: Error
     if (is_extern and params_res.is_parapoly) {
-        @panic("Can't have a parapoly extern function");
+        return self.errAt(name, .parapoly_extern_fn);
     }
 
     return .{ .fn_decl = .{
