@@ -167,7 +167,7 @@ Ray supports:
 - [maps](#Maps)
 - [structures](#Structures)
 - [unions](#Unions)
-- [inline unions](#Inline%20unions)
+- [inline unions](#inline-unions)
 - [error unions](#Error%20unions)
 - [functions](#Functions)
 
@@ -295,7 +295,7 @@ In practise the syntax 2 is the preferred way.
 
 ### Arrays
 
-An array is an mutable homogeneous sequence of data, meaning that all the values share the same type. To declare an array literal you must surround values with `[]` and seperate them with commas. Type will be infered from the values so you don't have to write it. If multiple types are found among the values, an [inline unions](#Inline%20unions).
+An array is an mutable homogeneous sequence of data, meaning that all the values share the same type. To declare an array literal you must surround values with `[]` and seperate them with commas. Type will be infered from the values so you don't have to write it. If multiple types are found among the values, an [inline unions](#inline-unions).
 
 ```zig
 data := [1, 2, 3] // type is: []int
